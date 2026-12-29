@@ -1,0 +1,2208 @@
+diff --git a/src/LedgerDesk.Persistence/Backup/WorkspaceOperationsJournal.cs b/src/LedgerDesk.Persistence/Backup/WorkspaceOperationsJournal.cs
+index 4e39aea..d80508d 100644
+--- a/src/LedgerDesk.Persistence/Backup/WorkspaceOperationsJournal.cs
++++ b/src/LedgerDesk.Persistence/Backup/WorkspaceOperationsJournal.cs
+@@ -72,6 +72,50 @@ internal sealed record WorkspaceOperationDetails
+     public string? CheckpointWarning { get; init; }
+ }
+ 
++internal enum JsonPropertyState
++{
++    Absent = 0,
++    ExplicitNull = 1,
++    HasValue = 2
++}
++
++internal enum OperationDetailsParseFailureKind
++{
++    None = 0,
++    MissingOrWhitespace = 1,
++    JsonNull = 2,
++    NotJsonObject = 3,
++    MalformedJson = 4,
++    DuplicateProperty = 5,
++    InvalidPropertyNameCasing = 6,
++    InvalidPropertyType = 7,
++    InvalidFieldValue = 8
++}
++
++internal sealed record ParsedOperationDetails(
++    WorkspaceOperationDetails Details,
++    JsonPropertyState IsSameVolumeState,
++    JsonPropertyState DestinationTempPartPathState,
++    JsonPropertyState DestinationVolumeGuidState,
++    JsonPropertyState DestinationVolumeSerialState,
++    JsonPropertyState HadLiveDatabaseState,
++    JsonPropertyState RecoveryAttemptsState);
++
++internal sealed record OperationDetailsParseResult(
++    bool IsValid,
++    ParsedOperationDetails? Parsed,
++    OperationDetailsParseFailureKind FailureKind,
++    string? DiagnosticCode)
++{
++    public static OperationDetailsParseResult Success(ParsedOperationDetails parsed) =>
++        new(true, parsed, OperationDetailsParseFailureKind.None, null);
++
++    public static OperationDetailsParseResult Failure(
++        OperationDetailsParseFailureKind failureKind,
++        string diagnosticCode) =>
++        new(false, null, failureKind, diagnosticCode);
++}
++
+ /// <summary>
+ /// Narrow internal <c>Microsoft.Data.Sqlite</c> journal helper managing <c>workspace_operations_log</c>
+ /// and narrowly scoped <c>companies</c> read/upsert operations inside <c>registry.db</c>
+@@ -85,27 +129,345 @@ internal static class WorkspaceOperationsJournal
+         WriteIndented = false
+     };
+ 
++    private static readonly JsonDocumentOptions StrictJsonDocumentOptions = new()
++    {
++        AllowTrailingCommas = false,
++        CommentHandling = JsonCommentHandling.Disallow
++    };
++
++    private static readonly HashSet<string> KnownPropertiesOrdinal = new(StringComparer.Ordinal)
++    {
++        "isSameVolume",
++        "destinationTempPartPath",
++        "destinationVolumeGuid",
++        "destinationVolumeSerial",
++        "hadLiveDatabase",
++        "recoveryAttempts",
++        "diagnosticCode",
++        "quarantinePath",
++        "checkpointWarning"
++    };
++
++    private static readonly HashSet<string> KnownPropertiesIgnoreCase = new(
++        KnownPropertiesOrdinal,
++        StringComparer.OrdinalIgnoreCase);
++
+     public static string SerializeDetails(WorkspaceOperationDetails details)
+     {
+         Guard.NotNull(details);
+         return JsonSerializer.Serialize(details, JsonOptions);
+     }
+ 
+-    public static WorkspaceOperationDetails DeserializeDetails(string? detailsJson)
++    /// <summary>
++    /// Strictly parses <c>workspace_operations_log.details_json</c> in a single <see cref="JsonDocument"/> pass,
++    /// explicitly distinguishing property absence, explicit JSON <c>null</c>, valid typed values, and invalid token
++    /// types without ever fabricating default values on missing, blank, null, or malformed input.
++    /// Rejects exact and case-variant duplicate property names and miscased known property names while preserving
++    /// forward compatibility with genuinely unknown future additive properties.
++    /// </summary>
++    public static OperationDetailsParseResult TryParseDetails(string? detailsJson)
+     {
+         if (string.IsNullOrWhiteSpace(detailsJson))
+         {
+-            return new WorkspaceOperationDetails();
++            return OperationDetailsParseResult.Failure(
++                OperationDetailsParseFailureKind.MissingOrWhitespace,
++                "RECOVERY_DETAILS_MISSING_OR_BLANK");
+         }
+ 
++        JsonDocument doc;
+         try
+         {
+-            return JsonSerializer.Deserialize<WorkspaceOperationDetails>(detailsJson, JsonOptions)
+-                ?? new WorkspaceOperationDetails();
++            doc = JsonDocument.Parse(detailsJson, StrictJsonDocumentOptions);
+         }
+         catch (JsonException)
+         {
+-            return new WorkspaceOperationDetails();
++            return OperationDetailsParseResult.Failure(
++                OperationDetailsParseFailureKind.MalformedJson,
++                "RECOVERY_DETAILS_MALFORMED_JSON");
++        }
++
++        using (doc)
++        {
++            JsonElement root = doc.RootElement;
++            if (root.ValueKind == JsonValueKind.Null)
++            {
++                return OperationDetailsParseResult.Failure(
++                    OperationDetailsParseFailureKind.JsonNull,
++                    "RECOVERY_DETAILS_JSON_NULL");
++            }
++
++            if (root.ValueKind != JsonValueKind.Object)
++            {
++                return OperationDetailsParseResult.Failure(
++                    OperationDetailsParseFailureKind.NotJsonObject,
++                    "RECOVERY_DETAILS_NOT_JSON_OBJECT");
++            }
++
++            HashSet<string> seenNamesIgnoreCase = new(StringComparer.OrdinalIgnoreCase);
++
++            bool? isSameVolume = null;
++            JsonPropertyState isSameVolumeState = JsonPropertyState.Absent;
++
++            string? destinationTempPartPath = null;
++            JsonPropertyState destinationTempPartPathState = JsonPropertyState.Absent;
++
++            string? destinationVolumeGuid = null;
++            JsonPropertyState destinationVolumeGuidState = JsonPropertyState.Absent;
++
++            uint? destinationVolumeSerial = null;
++            JsonPropertyState destinationVolumeSerialState = JsonPropertyState.Absent;
++
++            bool? hadLiveDatabase = null;
++            JsonPropertyState hadLiveDatabaseState = JsonPropertyState.Absent;
++
++            int recoveryAttempts = 0;
++            JsonPropertyState recoveryAttemptsState = JsonPropertyState.Absent;
++
++            string? diagnosticCode = null;
++            string? quarantinePath = null;
++            string? checkpointWarning = null;
++
++            foreach (JsonProperty prop in root.EnumerateObject())
++            {
++                if (!seenNamesIgnoreCase.Add(prop.Name))
++                {
++                    return OperationDetailsParseResult.Failure(
++                        OperationDetailsParseFailureKind.DuplicateProperty,
++                        "RECOVERY_DETAILS_DUPLICATE_PROPERTY");
++                }
++
++                if (!KnownPropertiesOrdinal.Contains(prop.Name))
++                {
++                    if (KnownPropertiesIgnoreCase.Contains(prop.Name))
++                    {
++                        return OperationDetailsParseResult.Failure(
++                            OperationDetailsParseFailureKind.InvalidPropertyNameCasing,
++                            "RECOVERY_DETAILS_INVALID_PROPERTY_CASING");
++                    }
++
++                    // Permit genuinely unknown future additive properties with no case-variant collision.
++                    continue;
++                }
++
++                JsonElement value = prop.Value;
++                switch (prop.Name)
++                {
++                    case "isSameVolume":
++                        if (value.ValueKind == JsonValueKind.Null)
++                        {
++                            isSameVolumeState = JsonPropertyState.ExplicitNull;
++                        }
++                        else if (value.ValueKind is JsonValueKind.True or JsonValueKind.False)
++                        {
++                            isSameVolume = value.GetBoolean();
++                            isSameVolumeState = JsonPropertyState.HasValue;
++                        }
++                        else
++                        {
++                            return OperationDetailsParseResult.Failure(
++                                OperationDetailsParseFailureKind.InvalidPropertyType,
++                                "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE");
++                        }
++
++                        break;
++
++                    case "destinationTempPartPath":
++                        if (value.ValueKind == JsonValueKind.Null)
++                        {
++                            destinationTempPartPathState = JsonPropertyState.ExplicitNull;
++                        }
++                        else if (value.ValueKind == JsonValueKind.String)
++                        {
++                            string? text = value.GetString();
++                            if (string.IsNullOrWhiteSpace(text))
++                            {
++                                return OperationDetailsParseResult.Failure(
++                                    OperationDetailsParseFailureKind.InvalidFieldValue,
++                                    "RECOVERY_DETAILS_INVALID_TEMP_PART_PATH");
++                            }
++
++                            destinationTempPartPath = text;
++                            destinationTempPartPathState = JsonPropertyState.HasValue;
++                        }
++                        else
++                        {
++                            return OperationDetailsParseResult.Failure(
++                                OperationDetailsParseFailureKind.InvalidPropertyType,
++                                "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE");
++                        }
++
++                        break;
++
++                    case "destinationVolumeGuid":
++                        if (value.ValueKind == JsonValueKind.Null)
++                        {
++                            destinationVolumeGuidState = JsonPropertyState.ExplicitNull;
++                        }
++                        else if (value.ValueKind == JsonValueKind.String)
++                        {
++                            string? text = value.GetString();
++                            if (string.IsNullOrWhiteSpace(text))
++                            {
++                                return OperationDetailsParseResult.Failure(
++                                    OperationDetailsParseFailureKind.InvalidFieldValue,
++                                    "RECOVERY_DETAILS_INVALID_VOLUME_GUID");
++                            }
++
++                            destinationVolumeGuid = text;
++                            destinationVolumeGuidState = JsonPropertyState.HasValue;
++                        }
++                        else
++                        {
++                            return OperationDetailsParseResult.Failure(
++                                OperationDetailsParseFailureKind.InvalidPropertyType,
++                                "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE");
++                        }
++
++                        break;
++
++                    case "destinationVolumeSerial":
++                        if (value.ValueKind == JsonValueKind.Null)
++                        {
++                            destinationVolumeSerialState = JsonPropertyState.ExplicitNull;
++                        }
++                        else if (value.ValueKind == JsonValueKind.Number
++                            && value.TryGetUInt32(out uint serial))
++                        {
++                            destinationVolumeSerial = serial;
++                            destinationVolumeSerialState = JsonPropertyState.HasValue;
++                        }
++                        else
++                        {
++                            return OperationDetailsParseResult.Failure(
++                                OperationDetailsParseFailureKind.InvalidPropertyType,
++                                "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE");
++                        }
++
++                        break;
++
++                    case "hadLiveDatabase":
++                        if (value.ValueKind == JsonValueKind.Null)
++                        {
++                            hadLiveDatabaseState = JsonPropertyState.ExplicitNull;
++                        }
++                        else if (value.ValueKind is JsonValueKind.True or JsonValueKind.False)
++                        {
++                            hadLiveDatabase = value.GetBoolean();
++                            hadLiveDatabaseState = JsonPropertyState.HasValue;
++                        }
++                        else
++                        {
++                            return OperationDetailsParseResult.Failure(
++                                OperationDetailsParseFailureKind.InvalidPropertyType,
++                                "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE");
++                        }
++
++                        break;
++
++                    case "recoveryAttempts":
++                        if (value.ValueKind == JsonValueKind.Null)
++                        {
++                            recoveryAttemptsState = JsonPropertyState.ExplicitNull;
++                        }
++                        else if (value.ValueKind == JsonValueKind.Number
++                            && value.TryGetInt32(out int attempts))
++                        {
++                            if (attempts < 0)
++                            {
++                                return OperationDetailsParseResult.Failure(
++                                    OperationDetailsParseFailureKind.InvalidFieldValue,
++                                    "RECOVERY_DETAILS_INVALID_RECOVERY_ATTEMPTS");
++                            }
++
++                            recoveryAttempts = attempts;
++                            recoveryAttemptsState = JsonPropertyState.HasValue;
++                        }
++                        else
++                        {
++                            return OperationDetailsParseResult.Failure(
++                                OperationDetailsParseFailureKind.InvalidPropertyType,
++                                "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE");
++                        }
++
++                        break;
++
++                    case "diagnosticCode":
++                        if (value.ValueKind == JsonValueKind.Null)
++                        {
++                            diagnosticCode = null;
++                        }
++                        else if (value.ValueKind == JsonValueKind.String)
++                        {
++                            diagnosticCode = value.GetString();
++                        }
++                        else
++                        {
++                            return OperationDetailsParseResult.Failure(
++                                OperationDetailsParseFailureKind.InvalidPropertyType,
++                                "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE");
++                        }
++
++                        break;
++
++                    case "quarantinePath":
++                        if (value.ValueKind == JsonValueKind.Null)
++                        {
++                            quarantinePath = null;
++                        }
++                        else if (value.ValueKind == JsonValueKind.String)
++                        {
++                            quarantinePath = value.GetString();
++                        }
++                        else
++                        {
++                            return OperationDetailsParseResult.Failure(
++                                OperationDetailsParseFailureKind.InvalidPropertyType,
++                                "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE");
++                        }
++
++                        break;
++
++                    case "checkpointWarning":
++                        if (value.ValueKind == JsonValueKind.Null)
++                        {
++                            checkpointWarning = null;
++                        }
++                        else if (value.ValueKind == JsonValueKind.String)
++                        {
++                            checkpointWarning = value.GetString();
++                        }
++                        else
++                        {
++                            return OperationDetailsParseResult.Failure(
++                                OperationDetailsParseFailureKind.InvalidPropertyType,
++                                "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE");
++                        }
++
++                        break;
++                }
++            }
++
++            WorkspaceOperationDetails details = new()
++            {
++                IsSameVolume = isSameVolume,
++                DestinationTempPartPath = destinationTempPartPath,
++                DestinationVolumeGuid = destinationVolumeGuid,
++                DestinationVolumeSerial = destinationVolumeSerial,
++                HadLiveDatabase = hadLiveDatabase,
++                RecoveryAttempts = recoveryAttempts,
++                DiagnosticCode = diagnosticCode,
++                QuarantinePath = quarantinePath,
++                CheckpointWarning = checkpointWarning
++            };
++
++            return OperationDetailsParseResult.Success(new ParsedOperationDetails(
++                details,
++                isSameVolumeState,
++                destinationTempPartPathState,
++                destinationVolumeGuidState,
++                destinationVolumeSerialState,
++                hadLiveDatabaseState,
++                recoveryAttemptsState));
+         }
+     }
+ 
+@@ -319,6 +681,119 @@ internal static class WorkspaceOperationsJournal
+         }
+     }
+ 
++    /// <summary>
++    /// Atomically escalates a recoverable Restore operation to <see cref="WorkspaceOperationState.ManualRecoveryRequired"/>
++    /// inside one <c>BEGIN IMMEDIATE</c> transaction while preserving <c>details_json</c> bit-for-bit verbatim
++    /// (<c>PO-SC-01</c> Option A, <c>PO-SC-02</c> Option A).
++    /// Performs two trigger-compliant steps (<c>LiveBackedUp/TargetReplaced -&gt; RollbackInProgress -&gt; ManualRecoveryRequired</c>)
++    /// atomically when required by Registry v1's <c>trg_workspace_ops_transition_guard</c>, and a direct single step
++    /// for <see cref="WorkspaceOperationState.RollbackInProgress"/> and <see cref="WorkspaceOperationState.RegistryCommitted"/>.
++    /// </summary>
++    public static async Task EscalateToManualRecoveryPreservingDetailsAsync(
++        SqliteConnection connection,
++        string operationUuid,
++        WorkspaceOperationState currentState,
++        DateTimeOffset updatedAtUtc,
++        CancellationToken cancellationToken = default)
++    {
++        if (currentState is not (WorkspaceOperationState.LiveBackedUp
++            or WorkspaceOperationState.TargetReplaced
++            or WorkspaceOperationState.RollbackInProgress
++            or WorkspaceOperationState.RegistryCommitted))
++        {
++            throw new InvalidOperationException(
++                $"State '{currentState}' cannot safely transition to ManualRecoveryRequired under Registry v1.");
++        }
++
++        string updatedAtSql = FormatUtcTimestamp(updatedAtUtc);
++
++        try
++        {
++            await using SqliteTransaction tx = await BeginImmediateAsync(connection, cancellationToken)
++                .ConfigureAwait(false);
++            try
++            {
++                if (currentState is WorkspaceOperationState.LiveBackedUp or WorkspaceOperationState.TargetReplaced)
++                {
++                    await ExecuteStateTransitionPreservingDetailsAsync(
++                            connection,
++                            tx,
++                            operationUuid,
++                            expectedCurrentState: currentState,
++                            targetState: WorkspaceOperationState.RollbackInProgress,
++                            updatedAtSql,
++                            cancellationToken)
++                        .ConfigureAwait(false);
++
++                    await ExecuteStateTransitionPreservingDetailsAsync(
++                            connection,
++                            tx,
++                            operationUuid,
++                            expectedCurrentState: WorkspaceOperationState.RollbackInProgress,
++                            targetState: WorkspaceOperationState.ManualRecoveryRequired,
++                            updatedAtSql,
++                            cancellationToken)
++                        .ConfigureAwait(false);
++                }
++                else
++                {
++                    await ExecuteStateTransitionPreservingDetailsAsync(
++                            connection,
++                            tx,
++                            operationUuid,
++                            expectedCurrentState: currentState,
++                            targetState: WorkspaceOperationState.ManualRecoveryRequired,
++                            updatedAtSql,
++                            cancellationToken)
++                        .ConfigureAwait(false);
++                }
++
++                await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
++            }
++            catch
++            {
++                await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
++                throw;
++            }
++        }
++        catch (SqliteException ex)
++        {
++            throw SqliteExceptionTranslator.Translate(ex, DatabaseKind.Registry, "EscalateToManualRecovery");
++        }
++    }
++
++    private static async Task ExecuteStateTransitionPreservingDetailsAsync(
++        SqliteConnection connection,
++        SqliteTransaction transaction,
++        string operationUuid,
++        WorkspaceOperationState expectedCurrentState,
++        WorkspaceOperationState targetState,
++        string updatedAtSql,
++        CancellationToken cancellationToken)
++    {
++        await using SqliteCommand cmd = connection.CreateCommand();
++        cmd.Transaction = transaction;
++        cmd.CommandText = """
++            UPDATE workspace_operations_log
++            SET
++                state = @TargetState,
++                updated_at = @UpdatedAt
++            WHERE operation_uuid = @OperationUuid
++              AND state = @ExpectedState;
++            """;
++        cmd.Parameters.AddWithValue("@OperationUuid", operationUuid);
++        cmd.Parameters.AddWithValue("@ExpectedState", SqlEnumCodec.ToSql(expectedCurrentState));
++        cmd.Parameters.AddWithValue("@TargetState", SqlEnumCodec.ToSql(targetState));
++        cmd.Parameters.AddWithValue("@UpdatedAt", updatedAtSql);
++
++        int affected = await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
++        if (affected != 1)
++        {
++            throw new InvalidOperationException(
++                $"Expected to transition exactly 1 workspace_operations_log row for '{operationUuid}' from '{expectedCurrentState}' to '{targetState}', but updated {affected}.");
++        }
++    }
++
+     /// <summary>
+     /// Executes the single atomic <c>BEGIN IMMEDIATE</c> commit point for Restore:
+     /// (1) upserts the <c>companies</c> row preserving immutable identity columns
+diff --git a/src/LedgerDesk.Persistence/Backup/WorkspaceRecoveryService.cs b/src/LedgerDesk.Persistence/Backup/WorkspaceRecoveryService.cs
+index 0a8585e..e18b38f 100644
+--- a/src/LedgerDesk.Persistence/Backup/WorkspaceRecoveryService.cs
++++ b/src/LedgerDesk.Persistence/Backup/WorkspaceRecoveryService.cs
+@@ -199,30 +199,22 @@ public sealed partial class WorkspaceRecoveryService : IWorkspaceRecoveryService
+         CancellationToken cancellationToken)
+     {
+         string stagingDir = _options.PathGuard.GetStagingOperationDirectory(op.OperationUuid);
+-        WorkspaceOperationDetails details = WorkspaceOperationsJournal.DeserializeDetails(op.DetailsJson);
++        OperationDetailsParseResult parseResult = WorkspaceOperationsJournal.TryParseDetails(op.DetailsJson);
+ 
+-        if (string.IsNullOrWhiteSpace(op.DestinationArchivePath))
++        if (!TryValidateBackupDetails(op, parseResult, out WorkspaceVolumeIdentity? expectedVolume, out string? validationErrorCode))
+         {
+-            BackupArchivePackage.TryDeleteDirectoryBestEffort(stagingDir);
+-            await TransitionBackupFailedAsync(registryConn, op.OperationUuid, details, "BACKUP_MISSING_DESTINATION_PATH", null, cancellationToken)
+-                .ConfigureAwait(false);
+-            return new WorkspaceRecoveryItemResult(
+-                op.OperationUuid,
+-                op.TargetCompanyId,
+-                op.OperationType,
+-                op.State,
+-                WorkspaceOperationState.Failed,
+-                WorkspaceRecoveryOutcome.Failed,
+-                "BACKUP_MISSING_DESTINATION_PATH");
++            string code = validationErrorCode!;
++            LogInvalidOperationDetails(_logger, op.OperationUuid, op.TargetCompanyId, op.State, code);
++            throw new WorkspaceRecoveryException(
++                code,
++                $"Backup operation '{op.OperationUuid}' in state '{op.State}' has missing, malformed, or inconsistent recovery metadata; failing closed without modifying journal or files.");
+         }
+ 
+-        WorkspaceVolumeIdentity? expectedVolume =
+-            details.DestinationVolumeGuid is not null && details.DestinationVolumeSerial.HasValue
+-                ? new WorkspaceVolumeIdentity(details.DestinationVolumeSerial.Value, details.DestinationVolumeGuid)
+-                : null;
++        WorkspaceOperationDetails details = parseResult.Parsed!.Details;
++        bool isCrossVolume = !details.IsSameVolume!.Value;
+ 
+-        // Correction A / DEC-P94-08: Distinguish disconnected/wrong volume from confirmed missing archive.
+-        ExternalArchiveAvailabilityProbeResult destProbe = _availabilityProbe(op.DestinationArchivePath, expectedVolume);
++        // Stage 2 (Correction A / DEC-P94-08): Distinguish disconnected/wrong volume from confirmed missing archive.
++        ExternalArchiveAvailabilityProbeResult destProbe = _availabilityProbe(op.DestinationArchivePath!, expectedVolume);
+ 
+         if (destProbe.Status is ExternalArchiveAvailabilityStatus.VolumeUnavailable
+             or ExternalArchiveAvailabilityStatus.TemporarilyInaccessible)
+@@ -243,27 +235,56 @@ public sealed partial class WorkspaceRecoveryService : IWorkspaceRecoveryService
+ 
+         if (destProbe.Status == ExternalArchiveAvailabilityStatus.UnsafePath)
+         {
+-            BackupArchivePackage.TryDeleteDirectoryBestEffort(stagingDir);
+-            string code = destProbe.DiagnosticCode ?? "BACKUP_UNSAFE_DESTINATION";
+-            await TransitionBackupFailedAsync(registryConn, op.OperationUuid, details, code, null, cancellationToken)
+-                .ConfigureAwait(false);
+-
+-            return new WorkspaceRecoveryItemResult(
+-                op.OperationUuid,
+-                op.TargetCompanyId,
+-                op.OperationType,
+-                op.State,
+-                WorkspaceOperationState.Failed,
+-                WorkspaceRecoveryOutcome.Failed,
+-                code);
++            const string unsafeCode = "RECOVERY_BACKUP_UNSAFE_DESTINATION";
++            LogInvalidOperationDetails(_logger, op.OperationUuid, op.TargetCompanyId, op.State, unsafeCode);
++            throw new WorkspaceRecoveryException(
++                unsafeCode,
++                $"Backup destination for operation '{op.OperationUuid}' failed path/reparse-point safety verification; failing closed without modifying journal or files.");
+         }
+ 
+         // Exact original destination volume is confirmed mounted and available.
+-        string canonicalDest = destProbe.CanonicalPath ?? op.DestinationArchivePath;
++        string canonicalDest = destProbe.CanonicalPath ?? op.DestinationArchivePath!;
+         bool finalExists = destProbe.Status == ExternalArchiveAvailabilityStatus.AvailableFileExists;
+ 
+-        // Safeguard A: Check operation-owned .part ONLY if ownership is verified by operation_uuid + recorded path + volume.
+-        string? verifiedOwnedPartPath = ResolveVerifiedOwnedPartPathIfPresent(op, details, canonicalDest, expectedVolume);
++        // Stage 3 & 4 (Safeguard A + Revision 4): Canonical .part validation & live reparse-point verification.
++        string? verifiedOwnedPartPath = null;
++        if (isCrossVolume)
++        {
++            OwnedPartResolutionResult partResolution = ResolveOwnedPartForCrossVolumeBackup(
++                op,
++                details,
++                canonicalDest,
++                expectedVolume);
++
++            if (partResolution.Status == OwnedPartResolutionStatus.Deferred)
++            {
++                string deferCode = partResolution.DiagnosticCode ?? "DESTINATION_VOLUME_UNAVAILABLE";
++                LogBackupRecoveryDeferred(_logger, op.OperationUuid, op.TargetCompanyId, deferCode);
++                return new WorkspaceRecoveryItemResult(
++                    op.OperationUuid,
++                    op.TargetCompanyId,
++                    op.OperationType,
++                    op.State,
++                    op.State,
++                    WorkspaceRecoveryOutcome.DeferredDestinationUnavailable,
++                    deferCode);
++            }
++
++            if (partResolution.Status == OwnedPartResolutionStatus.FailedClosed)
++            {
++                string failCode = partResolution.DiagnosticCode ?? "RECOVERY_BACKUP_TEMP_PART_UNSAFE_PATH";
++                LogInvalidOperationDetails(_logger, op.OperationUuid, op.TargetCompanyId, op.State, failCode);
++                throw new WorkspaceRecoveryException(
++                    failCode,
++                    $"Cross-volume temporary .part path for operation '{op.OperationUuid}' failed canonical ownership or reparse-point validation; failing closed without modifying journal or files.");
++            }
++
++            if (partResolution.Status == OwnedPartResolutionStatus.Present)
++            {
++                verifiedOwnedPartPath = partResolution.CanonicalPartPath;
++            }
++        }
++
+         bool partExists = verifiedOwnedPartPath is not null;
+ 
+         // Case 1 (Scenario 5, 6a, 6b, 7 / BKP-FI-13 & BKP-FI-14): Final archive exists at destination_archive_path.
+@@ -495,7 +516,47 @@ public sealed partial class WorkspaceRecoveryService : IWorkspaceRecoveryService
+         string stagingDir = _options.PathGuard.GetStagingOperationDirectory(op.OperationUuid);
+         string preRestoreDir = _options.PathGuard.GetPreRestoreOperationDirectory(op.OperationUuid);
+         string liveCompanyDbPath = _options.PathGuard.GetCompanyDatabasePath(op.TargetCompanyId);
+-        WorkspaceOperationDetails details = WorkspaceOperationsJournal.DeserializeDetails(op.DetailsJson);
++
++        // Validate operation details & metadata-vs-filesystem invariants BEFORE any journal or filesystem mutation.
++        OperationDetailsParseResult parseResult = WorkspaceOperationsJournal.TryParseDetails(op.DetailsJson);
++        if (!TryValidateRestoreDetailsForState(op, parseResult, preRestoreDir, out string? validationErrorCode))
++        {
++            string code = validationErrorCode!;
++            LogInvalidOperationDetails(_logger, op.OperationUuid, op.TargetCompanyId, op.State, code);
++
++            if (op.State is WorkspaceOperationState.LiveBackedUp
++                or WorkspaceOperationState.TargetReplaced
++                or WorkspaceOperationState.RollbackInProgress
++                or WorkspaceOperationState.RegistryCommitted)
++            {
++                // PO-SC-02 Option A: Atomically escalate preserving original details_json bit-for-bit verbatim,
++                // with ZERO filesystem mutations, ZERO forward migration, and ZERO cleanup.
++                await WorkspaceOperationsJournal.EscalateToManualRecoveryPreservingDetailsAsync(
++                        registryConn,
++                        op.OperationUuid,
++                        op.State,
++                        DateTimeOffset.UtcNow,
++                        cancellationToken)
++                    .ConfigureAwait(false);
++
++                return new WorkspaceRecoveryItemResult(
++                    op.OperationUuid,
++                    op.TargetCompanyId,
++                    op.OperationType,
++                    op.State,
++                    WorkspaceOperationState.ManualRecoveryRequired,
++                    WorkspaceRecoveryOutcome.ManualRecoveryRequired,
++                    code);
++            }
++
++            // PO-SC-01 Option A: Registry v1 forbids ManualRecoveryRequired from Staged/Quiesced;
++            // fail closed without touching journal or filesystem (and without acknowledging abandoned mutex).
++            throw new WorkspaceRecoveryException(
++                code,
++                $"Restore operation '{op.OperationUuid}' in pre-swap state '{op.State}' has missing, malformed, or inconsistent recovery metadata; failing closed without modifying journal or files.");
++        }
++
++        WorkspaceOperationDetails details = parseResult.Parsed!.Details;
+ 
+         // 1. Pre-swap interruption (Staged / Quiesced — BKP-FI-01): Live DB never moved.
+         if (op.State is WorkspaceOperationState.Staged or WorkspaceOperationState.Quiesced)
+@@ -549,7 +610,8 @@ public sealed partial class WorkspaceRecoveryService : IWorkspaceRecoveryService
+             _connectionFactory.ClearPool(liveCompanyDbPath);
+             SqliteConnection.ClearAllPools();
+ 
+-            if (details.HadLiveDatabase == true)
++            bool hadLiveDatabase = details.HadLiveDatabase!.Value;
++            if (hadLiveDatabase)
+             {
+                 string preRestoreDbPath = Path.Combine(preRestoreDir, WorkspacePathGuard.CompanyDatabaseFileName);
+                 bool preRestoreExists = _options.PathGuard.SafeFileExists(preRestoreDbPath);
+@@ -792,37 +854,404 @@ public sealed partial class WorkspaceRecoveryService : IWorkspaceRecoveryService
+             $"Unexpected non-terminal restore state '{op.State}' for operation '{op.OperationUuid}'.");
+     }
+ 
+-    private string? ResolveVerifiedOwnedPartPathIfPresent(
++    private enum OwnedPartResolutionStatus
++    {
++        Absent = 0,
++        Present = 1,
++        Deferred = 2,
++        FailedClosed = 3
++    }
++
++    private sealed record OwnedPartResolutionResult(
++        OwnedPartResolutionStatus Status,
++        string? CanonicalPartPath,
++        string? DiagnosticCode)
++    {
++        public static OwnedPartResolutionResult Absent { get; } = new(OwnedPartResolutionStatus.Absent, null, null);
++
++        public static OwnedPartResolutionResult Present(string canonicalPartPath) =>
++            new(OwnedPartResolutionStatus.Present, canonicalPartPath, null);
++
++        public static OwnedPartResolutionResult Deferred(string diagnosticCode) =>
++            new(OwnedPartResolutionStatus.Deferred, null, diagnosticCode);
++
++        public static OwnedPartResolutionResult FailedClosed(string diagnosticCode) =>
++            new(OwnedPartResolutionStatus.FailedClosed, null, diagnosticCode);
++    }
++
++    private bool TryValidateBackupDetails(
+         WorkspaceOperationRecord op,
+-        WorkspaceOperationDetails details,
+-        string canonicalDest,
+-        WorkspaceVolumeIdentity? expectedVolume)
++        OperationDetailsParseResult parseResult,
++        out WorkspaceVolumeIdentity? expectedVolume,
++        out string? diagnosticCode)
+     {
+-        if (string.IsNullOrWhiteSpace(details.DestinationTempPartPath))
++        expectedVolume = null;
++        diagnosticCode = null;
++
++        if (!parseResult.IsValid)
++        {
++            diagnosticCode = parseResult.DiagnosticCode ?? "RECOVERY_DETAILS_MALFORMED_JSON";
++            return false;
++        }
++
++        ParsedOperationDetails parsed = parseResult.Parsed!;
++        WorkspaceOperationDetails details = parsed.Details;
++
++        if (parsed.RecoveryAttemptsState == JsonPropertyState.Absent)
++        {
++            diagnosticCode = "RECOVERY_DETAILS_MISSING_RECOVERY_ATTEMPTS";
++            return false;
++        }
++
++        if (parsed.RecoveryAttemptsState == JsonPropertyState.ExplicitNull)
++        {
++            diagnosticCode = "RECOVERY_DETAILS_NULL_RECOVERY_ATTEMPTS";
++            return false;
++        }
++
++        if (parsed.IsSameVolumeState == JsonPropertyState.Absent)
++        {
++            diagnosticCode = "RECOVERY_BACKUP_MISSING_IS_SAME_VOLUME";
++            return false;
++        }
++
++        if (parsed.IsSameVolumeState == JsonPropertyState.ExplicitNull)
++        {
++            diagnosticCode = "RECOVERY_BACKUP_NULL_IS_SAME_VOLUME";
++            return false;
++        }
++
++        if (parsed.HadLiveDatabaseState == JsonPropertyState.Absent)
++        {
++            diagnosticCode = "RECOVERY_BACKUP_MISSING_HAD_LIVE_PROPERTY";
++            return false;
++        }
++
++        if (parsed.HadLiveDatabaseState == JsonPropertyState.HasValue)
++        {
++            diagnosticCode = "RECOVERY_BACKUP_UNEXPECTED_HAD_LIVE_FLAG";
++            return false;
++        }
++
++        if (string.IsNullOrWhiteSpace(op.DestinationArchivePath))
+         {
+-            return null;
++            diagnosticCode = "RECOVERY_BACKUP_MISSING_DESTINATION_PATH";
++            return false;
++        }
++
++        bool isSameVolume = details.IsSameVolume!.Value;
++        if (!isSameVolume)
++        {
++            if (parsed.DestinationVolumeGuidState != JsonPropertyState.HasValue
++                || parsed.DestinationVolumeSerialState != JsonPropertyState.HasValue)
++            {
++                diagnosticCode = "RECOVERY_BACKUP_MISSING_VOLUME_IDENTITY";
++                return false;
++            }
++
++            expectedVolume = new WorkspaceVolumeIdentity(
++                details.DestinationVolumeSerial!.Value,
++                details.DestinationVolumeGuid!);
++
++            if (parsed.DestinationTempPartPathState != JsonPropertyState.HasValue)
++            {
++                diagnosticCode = "RECOVERY_BACKUP_MISSING_TEMP_PART_PATH";
++                return false;
++            }
++
++            // Stage 1 (Pre-Probe): Canonical path, containment, and operation UUID ownership check.
++            if (!IsCanonicalPartPathSyntaxMatch(
++                op.DestinationArchivePath,
++                op.OperationUuid,
++                details.DestinationTempPartPath!))
++            {
++                diagnosticCode = "RECOVERY_BACKUP_TEMP_PART_PATH_MISMATCH";
++                return false;
++            }
++
++            return true;
++        }
++
++        // Same-volume backup rules.
++        if (parsed.DestinationVolumeGuidState == JsonPropertyState.Absent
++            || parsed.DestinationVolumeSerialState == JsonPropertyState.Absent)
++        {
++            diagnosticCode = "RECOVERY_BACKUP_MISSING_VOLUME_IDENTITY";
++            return false;
++        }
++
++        bool hasGuid = parsed.DestinationVolumeGuidState == JsonPropertyState.HasValue;
++        bool hasSerial = parsed.DestinationVolumeSerialState == JsonPropertyState.HasValue;
++        if (hasGuid != hasSerial)
++        {
++            diagnosticCode = "RECOVERY_BACKUP_PARTIAL_VOLUME_IDENTITY";
++            return false;
+         }
+ 
+-        // Safeguard A: Ownership requires exact match against deterministic <dest>.<op_uuid>.part derivation.
++        if (hasGuid)
++        {
++            WorkspaceVolumeIdentity recordedVolume = new(
++                details.DestinationVolumeSerial!.Value,
++                details.DestinationVolumeGuid!);
++            WorkspaceVolumeIdentity workspaceVolume = _options.PathGuard.WorkspaceVolume;
++
++            if (recordedVolume.VolumeSerialNumber != workspaceVolume.VolumeSerialNumber
++                || !string.Equals(recordedVolume.VolumeGuidPath, workspaceVolume.VolumeGuidPath, StringComparison.OrdinalIgnoreCase))
++            {
++                diagnosticCode = "RECOVERY_BACKUP_SAME_VOLUME_IDENTITY_MISMATCH";
++                return false;
++            }
++
++            expectedVolume = recordedVolume;
++        }
++        else
++        {
++            // Both ExplicitNull on same-volume backup (e.g., historical/minimal same-volume fixture):
++            // bind expectedVolume to WorkspaceVolume so destination-volume verification is NEVER bypassed.
++            expectedVolume = _options.PathGuard.WorkspaceVolume;
++        }
++
++        if (parsed.DestinationTempPartPathState == JsonPropertyState.Absent)
++        {
++            diagnosticCode = "RECOVERY_BACKUP_MISSING_TEMP_PART_PROPERTY";
++            return false;
++        }
++
++        if (parsed.DestinationTempPartPathState == JsonPropertyState.HasValue)
++        {
++            diagnosticCode = "RECOVERY_BACKUP_UNEXPECTED_TEMP_PART_PATH";
++            return false;
++        }
++
++        return true;
++    }
++
++    private static bool TryValidateRestoreDetailsForState(
++        WorkspaceOperationRecord op,
++        OperationDetailsParseResult parseResult,
++        string preRestoreDir,
++        out string? diagnosticCode)
++    {
++        diagnosticCode = null;
++
++        if (!parseResult.IsValid)
++        {
++            diagnosticCode = parseResult.DiagnosticCode ?? "RECOVERY_DETAILS_MALFORMED_JSON";
++            return false;
++        }
++
++        ParsedOperationDetails parsed = parseResult.Parsed!;
++        WorkspaceOperationDetails details = parsed.Details;
++
++        if (parsed.RecoveryAttemptsState == JsonPropertyState.Absent)
++        {
++            diagnosticCode = "RECOVERY_DETAILS_MISSING_RECOVERY_ATTEMPTS";
++            return false;
++        }
++
++        if (parsed.RecoveryAttemptsState == JsonPropertyState.ExplicitNull)
++        {
++            diagnosticCode = "RECOVERY_DETAILS_NULL_RECOVERY_ATTEMPTS";
++            return false;
++        }
++
++        if (parsed.IsSameVolumeState == JsonPropertyState.Absent)
++        {
++            diagnosticCode = "RECOVERY_RESTORE_MISSING_IS_SAME_VOLUME";
++            return false;
++        }
++
++        if (parsed.IsSameVolumeState == JsonPropertyState.ExplicitNull)
++        {
++            diagnosticCode = "RECOVERY_RESTORE_NULL_IS_SAME_VOLUME";
++            return false;
++        }
++
++        if (details.IsSameVolume != true)
++        {
++            diagnosticCode = "RECOVERY_RESTORE_INVALID_IS_SAME_VOLUME";
++            return false;
++        }
++
++        if (op.State is WorkspaceOperationState.Staged or WorkspaceOperationState.Quiesced)
++        {
++            if (parsed.HadLiveDatabaseState == JsonPropertyState.Absent)
++            {
++                diagnosticCode = "RECOVERY_PRE_SWAP_MISSING_HAD_LIVE_PROPERTY";
++                return false;
++            }
++
++            if (parsed.HadLiveDatabaseState == JsonPropertyState.HasValue)
++            {
++                diagnosticCode = "RECOVERY_PRE_SWAP_UNEXPECTED_HAD_LIVE_FLAG";
++                return false;
++            }
++
++            if (HasAnySqliteBundleFile(preRestoreDir))
++            {
++                diagnosticCode = "RECOVERY_PRE_SWAP_UNEXPECTED_PRE_RESTORE_FILES";
++                return false;
++            }
++
++            return true;
++        }
++
++        if (op.State is WorkspaceOperationState.LiveBackedUp
++            or WorkspaceOperationState.TargetReplaced
++            or WorkspaceOperationState.RollbackInProgress
++            or WorkspaceOperationState.RegistryCommitted)
++        {
++            if (parsed.HadLiveDatabaseState == JsonPropertyState.Absent)
++            {
++                diagnosticCode = "RECOVERY_MISSING_HAD_LIVE_DATABASE";
++                return false;
++            }
++
++            if (parsed.HadLiveDatabaseState == JsonPropertyState.ExplicitNull)
++            {
++                diagnosticCode = "RECOVERY_NULL_HAD_LIVE_DATABASE";
++                return false;
++            }
++
++            if (details.HadLiveDatabase == false && HasAnySqliteBundleFile(preRestoreDir))
++            {
++                diagnosticCode = "RECOVERY_HAD_LIVE_DATABASE_CONTRADICTS_PRE_RESTORE";
++                return false;
++            }
++
++            return true;
++        }
++
++        return true;
++    }
++
++    private static bool HasAnySqliteBundleFile(string directoryPath)
++    {
++        if (!Directory.Exists(directoryPath))
++        {
++            return false;
++        }
++
++        string dbPath = Path.Combine(directoryPath, WorkspacePathGuard.CompanyDatabaseFileName);
++        foreach (string candidate in BackupArchivePackage.GetSqliteBundlePaths(dbPath))
++        {
++            if (File.Exists(candidate))
++            {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    private static bool IsCanonicalPartPathSyntaxMatch(
++        string destinationArchivePath,
++        string operationUuid,
++        string recordedTempPartPath)
++    {
++        if (HasUnsafeRawExternalPathSyntax(destinationArchivePath)
++            || HasUnsafeRawExternalPathSyntax(recordedTempPartPath))
++        {
++            return false;
++        }
++
++        string expectedCanonicalDest;
++        string normalizedRecordedPart;
++        try
++        {
++            expectedCanonicalDest = Path.GetFullPath(destinationArchivePath);
++            normalizedRecordedPart = Path.GetFullPath(recordedTempPartPath);
++        }
++        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
++        {
++            return false;
++        }
++
++        if (!string.Equals(recordedTempPartPath, normalizedRecordedPart, StringComparison.OrdinalIgnoreCase))
++        {
++            return false;
++        }
++
++        string expectedPartPath = $"{expectedCanonicalDest}.{operationUuid}.part";
++        if (!string.Equals(recordedTempPartPath, expectedPartPath, StringComparison.OrdinalIgnoreCase))
++        {
++            return false;
++        }
++
++        string? expectedParentDir = Path.GetDirectoryName(expectedCanonicalDest);
++        string? recordedParentDir = Path.GetDirectoryName(recordedTempPartPath);
++        if (string.IsNullOrEmpty(expectedParentDir)
++            || !string.Equals(recordedParentDir, expectedParentDir, StringComparison.OrdinalIgnoreCase))
++        {
++            return false;
++        }
++
++        string expectedSuffix = $".{operationUuid}.part";
++        return recordedTempPartPath.EndsWith(expectedSuffix, StringComparison.OrdinalIgnoreCase);
++    }
++
++    private static bool HasUnsafeRawExternalPathSyntax(string path)
++    {
++        if (string.IsNullOrWhiteSpace(path)
++            || path.StartsWith(@"\\", StringComparison.Ordinal)
++            || path.StartsWith("//", StringComparison.Ordinal)
++            || path.Contains('\0', StringComparison.Ordinal))
++        {
++            return true;
++        }
++
++        if (!Path.IsPathFullyQualified(path))
++        {
++            return true;
++        }
++
++        string[] segments = path.Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
++        foreach (string segment in segments)
++        {
++            if (segment is "." or "..")
++            {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    private OwnedPartResolutionResult ResolveOwnedPartForCrossVolumeBackup(
++        WorkspaceOperationRecord op,
++        WorkspaceOperationDetails details,
++        string canonicalDest,
++        WorkspaceVolumeIdentity? expectedVolume)
++    {
++        // Stage 3: Live PathGuard validation (reparse-point & canonical containment) on derived AND recorded .part paths.
+         ValidatedExternalArchivePath derivedPart;
++        ValidatedExternalArchivePath validatedRecordedPart;
+         try
+         {
+             derivedPart = _options.PathGuard.GetCrossVolumePartFilePath(canonicalDest, op.OperationUuid);
++            validatedRecordedPart = _options.PathGuard.ValidateExternalArchivePath(details.DestinationTempPartPath!);
+         }
+         catch (UnsafeWorkspacePathException)
+         {
+-            return null;
++            return OwnedPartResolutionResult.FailedClosed("RECOVERY_BACKUP_TEMP_PART_UNSAFE_PATH");
+         }
+ 
+-        if (!string.Equals(details.DestinationTempPartPath, derivedPart.CanonicalPath, StringComparison.OrdinalIgnoreCase))
++        if (!string.Equals(validatedRecordedPart.CanonicalPath, derivedPart.CanonicalPath, StringComparison.OrdinalIgnoreCase))
+         {
+-            return null;
++            return OwnedPartResolutionResult.FailedClosed("RECOVERY_BACKUP_TEMP_PART_PATH_MISMATCH");
+         }
+ 
++        // Stage 4: Probe .part availability on verified original volume with explicit discriminated status.
+         ExternalArchiveAvailabilityProbeResult partProbe = _availabilityProbe(derivedPart.CanonicalPath, expectedVolume);
+-        return partProbe.Status == ExternalArchiveAvailabilityStatus.AvailableFileExists
+-            ? derivedPart.CanonicalPath
+-            : null;
++        return partProbe.Status switch
++        {
++            ExternalArchiveAvailabilityStatus.AvailableFileExists => OwnedPartResolutionResult.Present(derivedPart.CanonicalPath),
++            ExternalArchiveAvailabilityStatus.AvailableFileMissing => OwnedPartResolutionResult.Absent,
++            ExternalArchiveAvailabilityStatus.VolumeUnavailable or ExternalArchiveAvailabilityStatus.TemporarilyInaccessible =>
++                OwnedPartResolutionResult.Deferred(partProbe.DiagnosticCode ?? "DESTINATION_VOLUME_UNAVAILABLE"),
++            ExternalArchiveAvailabilityStatus.UnsafePath => OwnedPartResolutionResult.FailedClosed("RECOVERY_BACKUP_TEMP_PART_UNSAFE_PATH"),
++            _ => OwnedPartResolutionResult.FailedClosed("RECOVERY_BACKUP_TEMP_PART_UNSAFE_PATH")
++        };
+     }
+ 
+     private async Task<(bool IsValid, string? ArchiveSha256, string DiagnosticCode, bool HitDiskFull)> VerifyArchiveInIsolatedTempAsync(
+@@ -1096,5 +1525,16 @@ public sealed partial class WorkspaceRecoveryService : IWorkspaceRecoveryService
+         Level = LogLevel.Warning,
+         Message = "Post-RegistryCommitted forward migration failed during recovery. OperationUuid={OperationUuid} ExceptionType={ExceptionType}")]
+     private static partial void LogForwardMigrationDeferredDuringRecovery(ILogger logger, string operationUuid, string exceptionType);
++
++    [LoggerMessage(
++        EventId = 9425,
++        Level = LogLevel.Error,
++        Message = "Workspace recovery detected missing, malformed, or inconsistent operation details; failing closed without filesystem cleanup. OperationUuid={OperationUuid} CompanyId={CompanyId} State={OperationState} Code={DiagnosticCode}")]
++    private static partial void LogInvalidOperationDetails(
++        ILogger logger,
++        string operationUuid,
++        string companyId,
++        WorkspaceOperationState operationState,
++        string diagnosticCode);
+ }
+ 
+diff --git a/tests/LedgerDesk.Integration.Tests/Persistence/WorkspaceRecoveryFaultInjectionTests.cs b/tests/LedgerDesk.Integration.Tests/Persistence/WorkspaceRecoveryFaultInjectionTests.cs
+index 50b5337..2558e16 100644
+--- a/tests/LedgerDesk.Integration.Tests/Persistence/WorkspaceRecoveryFaultInjectionTests.cs
++++ b/tests/LedgerDesk.Integration.Tests/Persistence/WorkspaceRecoveryFaultInjectionTests.cs
+@@ -1,3 +1,5 @@
++using System.Diagnostics;
++using System.Globalization;
+ using System.Text;
+ using LedgerDesk.Application.Abstractions;
+ using LedgerDesk.Persistence.Backup;
+@@ -1132,6 +1134,1058 @@ public sealed class WorkspaceRecoveryFaultInjectionTests
+         Assert.True(m2.HasManualRecoveryRequired);
+     }
+ 
++    // =========================================================================
++    // P9.4 Post-Implementation Safety Correction Tests (SC-01 through SC-21.8)
++    // =========================================================================
++
++    [Theory]
++    [InlineData("", "RECOVERY_DETAILS_MISSING_OR_BLANK")]
++    [InlineData("   \t\r\n  ", "RECOVERY_DETAILS_MISSING_OR_BLANK")]
++    [InlineData("{corrupt-json", "RECOVERY_DETAILS_MALFORMED_JSON")]
++    [InlineData("null", "RECOVERY_DETAILS_JSON_NULL")]
++    [InlineData("{\"isSameVolume\":true,\"recoveryAttempts\":0}", "RECOVERY_MISSING_HAD_LIVE_DATABASE")]
++    [InlineData("{\"isSameVolume\":true,\"hadLiveDatabase\":null,\"recoveryAttempts\":0}", "RECOVERY_NULL_HAD_LIVE_DATABASE")]
++    [InlineData("{\"isSameVolume\":true,\"hadLiveDatabase\":\"true\",\"recoveryAttempts\":0}", "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE")]
++    [InlineData("{\"isSameVolume\":true,\"hadLiveDatabase\":1,\"recoveryAttempts\":0}", "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE")]
++    [InlineData("[]", "RECOVERY_DETAILS_NOT_JSON_OBJECT")]
++    [InlineData("{\"isSameVolume\":true,\"hadLiveDatabase\":false,\"recoveryAttempts\":0}", "RECOVERY_HAD_LIVE_DATABASE_CONTRADICTS_PRE_RESTORE")]
++    public async Task SC_01_To_06_RollbackInProgress_InvalidMissingNullOrContradictoryDetails_EscalatesWithoutDestruction(
++        string injectedDetailsJson,
++        string expectedDiagnosticCode)
++    {
++        using BackupRestoreTestHarness harness = new();
++        CrashedRestoreFixture fixture = await SetupCrashedRestoreAtStateAsync(harness, WorkspaceOperationState.RollbackInProgress);
++        await OverwriteOperationDetailsJsonAsync(harness, fixture.OperationUuid, injectedDetailsJson);
++
++        PreservedFilesSnapshot before = await CaptureFileSnapshotAsync(
++            fixture.LiveDbPath,
++            fixture.PreRestoreDbPath,
++            fixture.StagingDbPath);
++
++        WorkspaceRecoverySummary summary = await harness.RecoveryService.RecoverWorkspaceAsync();
++        WorkspaceRecoveryItemResult item = Assert.Single(summary.Items);
++        Assert.Equal(fixture.OperationUuid, item.OperationUuid);
++        Assert.Equal(WorkspaceOperationState.RollbackInProgress, item.InitialState);
++        Assert.Equal(WorkspaceOperationState.ManualRecoveryRequired, item.FinalState);
++        Assert.Equal(WorkspaceRecoveryOutcome.ManualRecoveryRequired, item.Outcome);
++        Assert.Equal(expectedDiagnosticCode, item.DiagnosticCode);
++        Assert.Contains(CompanyIdAlpha, summary.ManualRecoveryRequiredCompanyIds);
++
++        await AssertPreservedAfterFailureAsync(
++            harness,
++            fixture.OperationUuid,
++            WorkspaceOperationState.ManualRecoveryRequired,
++            injectedDetailsJson,
++            fixture.QuarantineOpDir,
++            before);
++    }
++
++    [Theory]
++    [InlineData("", "RECOVERY_DETAILS_MISSING_OR_BLANK")]
++    [InlineData("{corrupt-json", "RECOVERY_DETAILS_MALFORMED_JSON")]
++    [InlineData("null", "RECOVERY_DETAILS_JSON_NULL")]
++    [InlineData("{\"isSameVolume\":true,\"recoveryAttempts\":0}", "RECOVERY_MISSING_HAD_LIVE_DATABASE")]
++    [InlineData("{\"isSameVolume\":true,\"hadLiveDatabase\":null,\"recoveryAttempts\":0}", "RECOVERY_NULL_HAD_LIVE_DATABASE")]
++    [InlineData("{\"isSameVolume\":true,\"hadLiveDatabase\":\"true\",\"recoveryAttempts\":0}", "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE")]
++    [InlineData("{\"isSameVolume\":true,\"hadLiveDatabase\":false,\"recoveryAttempts\":0}", "RECOVERY_HAD_LIVE_DATABASE_CONTRADICTS_PRE_RESTORE")]
++    public async Task SC_07_LiveBackedUp_InvalidOrMissingDetails_AtomicallyEscalatesAndPreservesPreRestore(
++        string injectedDetailsJson,
++        string expectedDiagnosticCode)
++    {
++        using BackupRestoreTestHarness harness = new();
++        CrashedRestoreFixture fixture = await SetupCrashedRestoreAtStateAsync(harness, WorkspaceOperationState.LiveBackedUp);
++        await OverwriteOperationDetailsJsonAsync(harness, fixture.OperationUuid, injectedDetailsJson);
++
++        Assert.False(File.Exists(fixture.LiveDbPath));
++        Assert.True(File.Exists(fixture.PreRestoreDbPath));
++        PreservedFilesSnapshot before = await CaptureFileSnapshotAsync(
++            fixture.LiveDbPath,
++            fixture.PreRestoreDbPath,
++            fixture.StagingDbPath);
++
++        WorkspaceRecoverySummary summary = await harness.RecoveryService.RecoverWorkspaceAsync();
++        WorkspaceRecoveryItemResult item = Assert.Single(summary.Items);
++        Assert.Equal(WorkspaceOperationState.LiveBackedUp, item.InitialState);
++        Assert.Equal(WorkspaceOperationState.ManualRecoveryRequired, item.FinalState);
++        Assert.Equal(WorkspaceRecoveryOutcome.ManualRecoveryRequired, item.Outcome);
++        Assert.Equal(expectedDiagnosticCode, item.DiagnosticCode);
++
++        await AssertPreservedAfterFailureAsync(
++            harness,
++            fixture.OperationUuid,
++            WorkspaceOperationState.ManualRecoveryRequired,
++            injectedDetailsJson,
++            fixture.QuarantineOpDir,
++            before);
++    }
++
++    [Theory]
++    [InlineData("", "RECOVERY_DETAILS_MISSING_OR_BLANK")]
++    [InlineData("{corrupt-json", "RECOVERY_DETAILS_MALFORMED_JSON")]
++    [InlineData("null", "RECOVERY_DETAILS_JSON_NULL")]
++    [InlineData("{\"isSameVolume\":true,\"recoveryAttempts\":0}", "RECOVERY_MISSING_HAD_LIVE_DATABASE")]
++    [InlineData("{\"isSameVolume\":true,\"hadLiveDatabase\":null,\"recoveryAttempts\":0}", "RECOVERY_NULL_HAD_LIVE_DATABASE")]
++    [InlineData("{\"isSameVolume\":true,\"hadLiveDatabase\":false,\"recoveryAttempts\":0}", "RECOVERY_HAD_LIVE_DATABASE_CONTRADICTS_PRE_RESTORE")]
++    public async Task SC_08_TargetReplaced_InvalidOrContradictoryDetails_AtomicallyEscalatesAndPreservesLiveAndPreRestore(
++        string injectedDetailsJson,
++        string expectedDiagnosticCode)
++    {
++        using BackupRestoreTestHarness harness = new();
++        CrashedRestoreFixture fixture = await SetupCrashedRestoreAtStateAsync(harness, WorkspaceOperationState.TargetReplaced);
++        await OverwriteOperationDetailsJsonAsync(harness, fixture.OperationUuid, injectedDetailsJson);
++
++        Assert.True(File.Exists(fixture.LiveDbPath));
++        Assert.True(File.Exists(fixture.PreRestoreDbPath));
++        PreservedFilesSnapshot before = await CaptureFileSnapshotAsync(
++            fixture.LiveDbPath,
++            fixture.PreRestoreDbPath,
++            fixture.StagingDbPath);
++
++        WorkspaceRecoverySummary summary = await harness.RecoveryService.RecoverWorkspaceAsync();
++        WorkspaceRecoveryItemResult item = Assert.Single(summary.Items);
++        Assert.Equal(WorkspaceOperationState.TargetReplaced, item.InitialState);
++        Assert.Equal(WorkspaceOperationState.ManualRecoveryRequired, item.FinalState);
++        Assert.Equal(WorkspaceRecoveryOutcome.ManualRecoveryRequired, item.Outcome);
++        Assert.Equal(expectedDiagnosticCode, item.DiagnosticCode);
++
++        await AssertPreservedAfterFailureAsync(
++            harness,
++            fixture.OperationUuid,
++            WorkspaceOperationState.ManualRecoveryRequired,
++            injectedDetailsJson,
++            fixture.QuarantineOpDir,
++            before);
++    }
++
++    [Theory]
++    [InlineData("{corrupt-json", "RECOVERY_DETAILS_MALFORMED_JSON")]
++    [InlineData("{\"isSameVolume\":true,\"recoveryAttempts\":0}", "RECOVERY_MISSING_HAD_LIVE_DATABASE")]
++    [InlineData("{\"isSameVolume\":true,\"hadLiveDatabase\":null,\"recoveryAttempts\":0}", "RECOVERY_NULL_HAD_LIVE_DATABASE")]
++    [InlineData("{\"isSameVolume\":true,\"hadLiveDatabase\":false,\"recoveryAttempts\":0}", "RECOVERY_HAD_LIVE_DATABASE_CONTRADICTS_PRE_RESTORE")]
++    public async Task SC_09_RegistryCommitted_InvalidMissingOrContradictoryDetails_EscalatesDirectlyWithZeroMigrationAndZeroCleanup(
++        string injectedDetailsJson,
++        string expectedDiagnosticCode)
++    {
++        using BackupRestoreTestHarness harness = new();
++        // Use a v1 backup restored on a v2 app so any accidental forward migration is provably detected!
++        CrashedRestoreFixture fixture = await SetupCrashedRestoreAtStateAsync(
++            harness,
++            WorkspaceOperationState.RegistryCommitted,
++            useV1Archive: true);
++        await OverwriteOperationDetailsJsonAsync(harness, fixture.OperationUuid, injectedDetailsJson);
++
++        Assert.Equal(1, (await harness.MigrationRunner.InspectCompanySchemaAsync(CompanyIdAlpha)).CurrentVersion);
++        Assert.True(File.Exists(fixture.PreRestoreDbPath));
++
++        PreservedFilesSnapshot before = await CaptureFileSnapshotAsync(
++            fixture.LiveDbPath,
++            fixture.PreRestoreDbPath,
++            fixture.StagingDbPath);
++
++        WorkspaceRecoverySummary summary = await harness.RecoveryService.RecoverWorkspaceAsync();
++        WorkspaceRecoveryItemResult item = Assert.Single(summary.Items);
++        Assert.Equal(WorkspaceOperationState.RegistryCommitted, item.InitialState);
++        Assert.Equal(WorkspaceOperationState.ManualRecoveryRequired, item.FinalState);
++        Assert.Equal(WorkspaceRecoveryOutcome.ManualRecoveryRequired, item.Outcome);
++        Assert.Equal(expectedDiagnosticCode, item.DiagnosticCode);
++
++        // Live DB MUST still be schema version 1 (zero migration attempted) and byte-for-byte identical.
++        Assert.Equal(1, (await harness.MigrationRunner.InspectCompanySchemaAsync(CompanyIdAlpha)).CurrentVersion);
++
++        await AssertPreservedAfterFailureAsync(
++            harness,
++            fixture.OperationUuid,
++            WorkspaceOperationState.ManualRecoveryRequired,
++            injectedDetailsJson,
++            fixture.QuarantineOpDir,
++            before);
++    }
++
++    [Theory]
++    [InlineData(WorkspaceOperationState.Staged, "", "RECOVERY_DETAILS_MISSING_OR_BLANK", false)]
++    [InlineData(WorkspaceOperationState.Staged, "{corrupt", "RECOVERY_DETAILS_MALFORMED_JSON", false)]
++    [InlineData(WorkspaceOperationState.Staged, "null", "RECOVERY_DETAILS_JSON_NULL", false)]
++    [InlineData(WorkspaceOperationState.Staged, "{\"isSameVolume\":true,\"recoveryAttempts\":0}", "RECOVERY_PRE_SWAP_MISSING_HAD_LIVE_PROPERTY", false)]
++    [InlineData(WorkspaceOperationState.Staged, "{\"isSameVolume\":true,\"hadLiveDatabase\":true,\"recoveryAttempts\":0}", "RECOVERY_PRE_SWAP_UNEXPECTED_HAD_LIVE_FLAG", false)]
++    [InlineData(WorkspaceOperationState.Staged, "{\"isSameVolume\":true,\"hadLiveDatabase\":false,\"recoveryAttempts\":0}", "RECOVERY_PRE_SWAP_UNEXPECTED_HAD_LIVE_FLAG", false)]
++    [InlineData(WorkspaceOperationState.Quiesced, "{corrupt", "RECOVERY_DETAILS_MALFORMED_JSON", false)]
++    [InlineData(WorkspaceOperationState.Quiesced, "{\"isSameVolume\":true,\"recoveryAttempts\":0}", "RECOVERY_PRE_SWAP_MISSING_HAD_LIVE_PROPERTY", false)]
++    [InlineData(WorkspaceOperationState.Quiesced, "{\"isSameVolume\":true,\"hadLiveDatabase\":true,\"recoveryAttempts\":0}", "RECOVERY_PRE_SWAP_UNEXPECTED_HAD_LIVE_FLAG", false)]
++    [InlineData(WorkspaceOperationState.Quiesced, "{\"isSameVolume\":true,\"hadLiveDatabase\":null,\"recoveryAttempts\":0}", "RECOVERY_PRE_SWAP_UNEXPECTED_PRE_RESTORE_FILES", true)]
++    public async Task SC_10_PreSwapRestoreStagedAndQuiesced_InvalidDetailsOrUnexpectedPreRestore_FailsClosedPreservingAll(
++        WorkspaceOperationState initialState,
++        string injectedDetailsJson,
++        string expectedFailureCode,
++        bool plantUnexpectedPreRestoreFile)
++    {
++        using BackupRestoreTestHarness harness = new();
++        CrashedRestoreFixture fixture = await SetupCrashedRestoreAtStateAsync(harness, initialState);
++        await OverwriteOperationDetailsJsonAsync(harness, fixture.OperationUuid, injectedDetailsJson);
++
++        if (plantUnexpectedPreRestoreFile)
++        {
++            Directory.CreateDirectory(Path.GetDirectoryName(fixture.PreRestoreDbPath)!);
++            await File.WriteAllBytesAsync(fixture.PreRestoreDbPath, Encoding.UTF8.GetBytes("UNEXPECTED-PRE-RESTORE-DB"));
++        }
++
++        PreservedFilesSnapshot before = await CaptureFileSnapshotAsync(
++            fixture.LiveDbPath,
++            fixture.PreRestoreDbPath,
++            fixture.StagingDbPath);
++
++        using Mutex keeper = AbandonWorkspaceMutexDeterministically(harness.WorkspaceLock.MutexName);
++        await using IWorkspaceLockHandle abandonedHandle = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
++        GC.KeepAlive(keeper);
++
++        WorkspaceRecoveryException ex = await Assert.ThrowsAsync<WorkspaceRecoveryException>(
++            () => harness.RecoveryService.RecoverWorkspaceAsync(abandonedHandle));
++        Assert.Equal(expectedFailureCode, ex.FailureCode);
++        Assert.False(abandonedHandle.IsAbandonedRecoveryCompleted);
++
++        await AssertPreservedAfterFailureAsync(
++            harness,
++            fixture.OperationUuid,
++            initialState,
++            injectedDetailsJson,
++            fixture.QuarantineOpDir,
++            before);
++    }
++
++    [Theory]
++    [InlineData(WorkspaceOperationState.Staged, false, "{corrupt", "RECOVERY_DETAILS_MALFORMED_JSON")]
++    [InlineData(WorkspaceOperationState.ArchiveStaged, false, "null", "RECOVERY_DETAILS_JSON_NULL")]
++    [InlineData(WorkspaceOperationState.ArchiveStaged, false, "{\"destinationTempPartPath\":null,\"destinationVolumeGuid\":null,\"destinationVolumeSerial\":null,\"hadLiveDatabase\":null,\"recoveryAttempts\":0}", "RECOVERY_BACKUP_MISSING_IS_SAME_VOLUME")]
++    [InlineData(WorkspaceOperationState.Staged, false, "{\"isSameVolume\":null,\"destinationTempPartPath\":null,\"destinationVolumeGuid\":null,\"destinationVolumeSerial\":null,\"hadLiveDatabase\":null,\"recoveryAttempts\":0}", "RECOVERY_BACKUP_NULL_IS_SAME_VOLUME")]
++    [InlineData(WorkspaceOperationState.ArchiveStaged, false, "{\"isSameVolume\":true,\"destinationTempPartPath\":null,\"destinationVolumeGuid\":\"\\\\\\\\?\\\\Volume{abc}\",\"destinationVolumeSerial\":null,\"hadLiveDatabase\":null,\"recoveryAttempts\":0}", "RECOVERY_BACKUP_PARTIAL_VOLUME_IDENTITY")]
++    [InlineData(WorkspaceOperationState.ArchiveStaged, true, "{\"isSameVolume\":false,\"destinationTempPartPath\":\"C:\\\\fake.part\",\"destinationVolumeGuid\":null,\"destinationVolumeSerial\":null,\"hadLiveDatabase\":null,\"recoveryAttempts\":0}", "RECOVERY_BACKUP_MISSING_VOLUME_IDENTITY")]
++    [InlineData(WorkspaceOperationState.ArchiveStaged, false, "{\"isSameVolume\":true,\"destinationTempPartPath\":null,\"destinationVolumeGuid\":null,\"destinationVolumeSerial\":null,\"hadLiveDatabase\":true,\"recoveryAttempts\":0}", "RECOVERY_BACKUP_UNEXPECTED_HAD_LIVE_FLAG")]
++    [InlineData(WorkspaceOperationState.ArchiveStaged, false, "{\"isSameVolume\":true,\"destinationTempPartPath\":\"C:\\\\unexpected.part\",\"destinationVolumeGuid\":null,\"destinationVolumeSerial\":null,\"hadLiveDatabase\":null,\"recoveryAttempts\":0}", "RECOVERY_BACKUP_UNEXPECTED_TEMP_PART_PATH")]
++    public async Task SC_11_And_SC_15_BackupStagedAndArchiveStaged_InvalidMissingVolumeOrIsSameVolume_FailsClosedPreservingAll(
++        WorkspaceOperationState initialState,
++        bool isCrossVolume,
++        string injectedDetailsJson,
++        string expectedFailureCode)
++    {
++        using BackupRestoreTestHarness harness = new();
++        CrashedBackupFixture fixture = await SetupCrashedBackupAtStateAsync(harness, initialState, isCrossVolume);
++        await OverwriteOperationDetailsJsonAsync(harness, fixture.OperationUuid, injectedDetailsJson);
++
++        PreservedFilesSnapshot before = await CaptureFileSnapshotAsync(
++            fixture.LiveDbPath,
++            fixture.DestArchivePath,
++            fixture.OwnedPartPath,
++            fixture.StagingSentinelPath);
++
++        using Mutex keeper = AbandonWorkspaceMutexDeterministically(harness.WorkspaceLock.MutexName);
++        await using IWorkspaceLockHandle abandonedHandle = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
++        GC.KeepAlive(keeper);
++
++        WorkspaceRecoveryException ex = await Assert.ThrowsAsync<WorkspaceRecoveryException>(
++            () => harness.RecoveryService.RecoverWorkspaceAsync(abandonedHandle));
++        Assert.Equal(expectedFailureCode, ex.FailureCode);
++        Assert.False(abandonedHandle.IsAbandonedRecoveryCompleted);
++
++        await AssertPreservedAfterFailureAsync(
++            harness,
++            fixture.OperationUuid,
++            initialState,
++            injectedDetailsJson,
++            fixture.QuarantineOpDir,
++            before);
++    }
++
++    [Fact]
++    public async Task SC_12_And_SC_13_RepeatedRecoveryIdempotency_AndValidForwardCompatibleRegression()
++    {
++        // Part A (SC-12): Repeated recovery after ManualRecoveryRequired and after WorkspaceRecoveryException is strictly idempotent.
++        using (BackupRestoreTestHarness harness = new())
++        {
++            CrashedRestoreFixture fixture = await SetupCrashedRestoreAtStateAsync(harness, WorkspaceOperationState.TargetReplaced);
++            const string malformed = "{corrupt-for-idempotency";
++            await OverwriteOperationDetailsJsonAsync(harness, fixture.OperationUuid, malformed);
++            PreservedFilesSnapshot before = await CaptureFileSnapshotAsync(fixture.LiveDbPath, fixture.PreRestoreDbPath, fixture.StagingDbPath);
++
++            WorkspaceRecoverySummary r1 = await harness.RecoveryService.RecoverWorkspaceAsync();
++            Assert.Equal(WorkspaceOperationState.ManualRecoveryRequired, Assert.Single(r1.Items).FinalState);
++
++            WorkspaceRecoverySummary r2 = await harness.RecoveryService.RecoverWorkspaceAsync();
++            Assert.Empty(r2.Items);
++            Assert.Contains(CompanyIdAlpha, r2.ManualRecoveryRequiredCompanyIds);
++            Assert.True(r2.HasManualRecoveryRequired);
++
++            await AssertPreservedAfterFailureAsync(
++                harness,
++                fixture.OperationUuid,
++                WorkspaceOperationState.ManualRecoveryRequired,
++                malformed,
++                fixture.QuarantineOpDir,
++                before);
++        }
++
++        using (BackupRestoreTestHarness harnessFail = new())
++        {
++            CrashedRestoreFixture stagedFix = await SetupCrashedRestoreAtStateAsync(harnessFail, WorkspaceOperationState.Staged);
++            const string bad = "{corrupt-staged";
++            await OverwriteOperationDetailsJsonAsync(harnessFail, stagedFix.OperationUuid, bad);
++            PreservedFilesSnapshot before = await CaptureFileSnapshotAsync(stagedFix.LiveDbPath, stagedFix.StagingDbPath);
++
++            WorkspaceRecoveryException ex1 = await Assert.ThrowsAsync<WorkspaceRecoveryException>(() => harnessFail.RecoveryService.RecoverWorkspaceAsync());
++            WorkspaceRecoveryException ex2 = await Assert.ThrowsAsync<WorkspaceRecoveryException>(() => harnessFail.RecoveryService.RecoverWorkspaceAsync());
++            Assert.Equal("RECOVERY_DETAILS_MALFORMED_JSON", ex1.FailureCode);
++            Assert.Equal(ex1.FailureCode, ex2.FailureCode);
++            await AssertPreservedAfterFailureAsync(harnessFail, stagedFix.OperationUuid, WorkspaceOperationState.Staged, bad, stagedFix.QuarantineOpDir, before);
++        }
++
++        // Part B (SC-13): Valid forward-compatible unknown additive property ("futureAppHint":"v2") succeeds cleanly,
++        // AND valid HadLiveDatabase == false with empty .pre-restore succeeds cleanly!
++        using (BackupRestoreTestHarness harnessCompat = new())
++        {
++            CrashedRestoreFixture targetFix = await SetupCrashedRestoreAtStateAsync(harnessCompat, WorkspaceOperationState.TargetReplaced);
++            const string validWithUnknownAdditive =
++                "{\"isSameVolume\":true,\"destinationTempPartPath\":null,\"destinationVolumeGuid\":null,\"destinationVolumeSerial\":null,\"hadLiveDatabase\":true,\"recoveryAttempts\":0,\"diagnosticCode\":null,\"quarantinePath\":null,\"checkpointWarning\":null,\"futureAppHint\":\"v2\"}";
++            await OverwriteOperationDetailsJsonAsync(harnessCompat, targetFix.OperationUuid, validWithUnknownAdditive);
++
++            WorkspaceRecoverySummary ok = await harnessCompat.RecoveryService.RecoverWorkspaceAsync();
++            Assert.Equal(WorkspaceOperationState.RolledBack, Assert.Single(ok.Items).FinalState);
++            Assert.Equal("Current Live Co", await harnessCompat.ReadCompanyLegalNameAsync(CompanyIdAlpha));
++        }
++
++        // Valid HadLiveDatabase == false (brand-new company restore crashed at TargetReplaced with empty .pre-restore/) rolls back cleanly!
++        using (BackupRestoreTestHarness src = new())
++        using (BackupRestoreTestHarness dst = new())
++        {
++            await src.InitializeRegistryAndCompanyAsync(CompanyIdAlpha, "New Co Backup");
++            await src.SeedCompanyDomainDataAsync(CompanyIdAlpha, "New Co Backup", "ACC-NEW", "Party New");
++            string archive = Path.Combine(src.ExternalRoot, "new_co.abak");
++            await src.BackupService.CreateBackupAsync(CompanyIdAlpha, archive);
++
++            await dst.MigrationRunner.MigrateRegistryAsync();
++            WorkspaceRestoreService crashingNew = new(
++                dst.Options,
++                dst.ConnectionFactory,
++                dst.WorkspaceLock,
++                dst.MigrationRunner,
++                archiveLimits: null,
++                faultHook: (stage, _, _, _, _) =>
++                {
++                    if (stage == RestoreFaultStage.AfterTargetReplaced)
++                    {
++                        throw new BackupSimulatedCrashException("NewCoTargetReplaced");
++                    }
++                });
++            await Assert.ThrowsAsync<BackupSimulatedCrashException>(() => crashingNew.RestoreBackupAsync(archive, expectedCompanyId: null));
++
++            WorkspaceRecoverySummary newRec = await dst.RecoveryService.RecoverWorkspaceAsync();
++            Assert.Equal(WorkspaceOperationState.RolledBack, Assert.Single(newRec.Items).FinalState);
++            Assert.False(File.Exists(dst.Options.PathGuard.GetCompanyDatabasePath(CompanyIdAlpha)));
++        }
++    }
++
++    [Theory]
++    [InlineData("{\"isSameVolume\":true,\"hadLiveDatabase\":true,\"hadLiveDatabase\":false,\"recoveryAttempts\":0}", "RECOVERY_DETAILS_DUPLICATE_PROPERTY")]
++    [InlineData("{\"isSameVolume\":true,\"hadLiveDatabase\":true,\"HadLiveDatabase\":false,\"recoveryAttempts\":0}", "RECOVERY_DETAILS_DUPLICATE_PROPERTY")]
++    [InlineData("{\"isSameVolume\":true,\"HadLiveDatabase\":true,\"recoveryAttempts\":0}", "RECOVERY_DETAILS_INVALID_PROPERTY_CASING")]
++    [InlineData("{\"isSameVolume\":true,\"hadLiveDatabase\":true,\"recoveryAttempts\":0,\"extra\":1,\"Extra\":2}", "RECOVERY_DETAILS_DUPLICATE_PROPERTY")]
++    public async Task SC_14_DuplicateAndCaseVariantPropertyNames_RejectedWithoutDestruction(
++        string injectedDetailsJson,
++        string expectedCode)
++    {
++        // Restore RollbackInProgress -> ManualRecoveryRequired preserving all files & details_json verbatim.
++        using (BackupRestoreTestHarness restoreHarness = new())
++        {
++            CrashedRestoreFixture fixture = await SetupCrashedRestoreAtStateAsync(restoreHarness, WorkspaceOperationState.RollbackInProgress);
++            await OverwriteOperationDetailsJsonAsync(restoreHarness, fixture.OperationUuid, injectedDetailsJson);
++            PreservedFilesSnapshot before = await CaptureFileSnapshotAsync(fixture.LiveDbPath, fixture.PreRestoreDbPath, fixture.StagingDbPath);
++
++            WorkspaceRecoverySummary summary = await restoreHarness.RecoveryService.RecoverWorkspaceAsync();
++            WorkspaceRecoveryItemResult item = Assert.Single(summary.Items);
++            Assert.Equal(WorkspaceOperationState.ManualRecoveryRequired, item.FinalState);
++            Assert.Equal(expectedCode, item.DiagnosticCode);
++
++            await AssertPreservedAfterFailureAsync(
++                restoreHarness,
++                fixture.OperationUuid,
++                WorkspaceOperationState.ManualRecoveryRequired,
++                injectedDetailsJson,
++                fixture.QuarantineOpDir,
++                before);
++        }
++
++        // Backup ArchiveStaged -> WorkspaceRecoveryException preserving all files & details_json verbatim.
++        using (BackupRestoreTestHarness backupHarness = new())
++        {
++            CrashedBackupFixture fixture = await SetupCrashedBackupAtStateAsync(backupHarness, WorkspaceOperationState.ArchiveStaged, isCrossVolume: false);
++            await OverwriteOperationDetailsJsonAsync(backupHarness, fixture.OperationUuid, injectedDetailsJson);
++            PreservedFilesSnapshot before = await CaptureFileSnapshotAsync(fixture.LiveDbPath, fixture.DestArchivePath, fixture.StagingSentinelPath);
++
++            WorkspaceRecoveryException ex = await Assert.ThrowsAsync<WorkspaceRecoveryException>(
++                () => backupHarness.RecoveryService.RecoverWorkspaceAsync());
++            Assert.Equal(expectedCode, ex.FailureCode);
++
++            await AssertPreservedAfterFailureAsync(
++                backupHarness,
++                fixture.OperationUuid,
++                WorkspaceOperationState.ArchiveStaged,
++                injectedDetailsJson,
++                fixture.QuarantineOpDir,
++                before);
++        }
++    }
++
++    [Fact]
++    public async Task SC_16_To_19_CrossVolumeBackupPartPathMismatchOutsideUuidAndJunctionReparse_FailsClosedPreservingAll()
++    {
++        // SC-16: Same directory, wrong filename.
++        using (BackupRestoreTestHarness h16 = new())
++        {
++            CrashedBackupFixture f = await SetupCrashedBackupAtStateAsync(h16, WorkspaceOperationState.ArchiveStaged, isCrossVolume: true);
++            string wrongNamePart = Path.Combine(Path.GetDirectoryName(f.DestArchivePath)!, $"other.abak.{f.OperationUuid}.part");
++            await File.WriteAllBytesAsync(wrongNamePart, Encoding.UTF8.GetBytes("WRONG-NAME-PART"));
++            string badJson = BuildCrossVolumeBackupDetailsJson(h16, wrongNamePart, recoveryAttempts: 0);
++            await OverwriteOperationDetailsJsonAsync(h16, f.OperationUuid, badJson);
++
++            PreservedFilesSnapshot before = await CaptureFileSnapshotAsync(f.LiveDbPath, f.OwnedPartPath, wrongNamePart, f.StagingSentinelPath);
++            WorkspaceRecoveryException ex = await Assert.ThrowsAsync<WorkspaceRecoveryException>(() => h16.RecoveryService.RecoverWorkspaceAsync());
++            Assert.Equal("RECOVERY_BACKUP_TEMP_PART_PATH_MISMATCH", ex.FailureCode);
++            await AssertPreservedAfterFailureAsync(h16, f.OperationUuid, WorkspaceOperationState.ArchiveStaged, badJson, f.QuarantineOpDir, before);
++        }
++
++        // SC-17: Outside approved destination directory AND .. traversal.
++        using (BackupRestoreTestHarness h17 = new())
++        {
++            CrashedBackupFixture f = await SetupCrashedBackupAtStateAsync(h17, WorkspaceOperationState.ArchiveStaged, isCrossVolume: true);
++            string outsideDir = Path.Combine(h17.ExternalRoot, "outside_dir");
++            Directory.CreateDirectory(outsideDir);
++            string outsidePart = Path.Combine(outsideDir, $"{Path.GetFileName(f.DestArchivePath)}.{f.OperationUuid}.part");
++            await File.WriteAllBytesAsync(outsidePart, Encoding.UTF8.GetBytes("OUTSIDE-PART"));
++
++            foreach (string candidate in new[]
++            {
++                outsidePart,
++                Path.Combine(Path.GetDirectoryName(f.DestArchivePath)!, "..", "outside_dir", $"{Path.GetFileName(f.DestArchivePath)}.{f.OperationUuid}.part")
++            })
++            {
++                string badJson = BuildCrossVolumeBackupDetailsJson(h17, candidate, recoveryAttempts: 0);
++                await OverwriteOperationDetailsJsonAsync(h17, f.OperationUuid, badJson);
++                PreservedFilesSnapshot before = await CaptureFileSnapshotAsync(f.LiveDbPath, f.OwnedPartPath, outsidePart, f.StagingSentinelPath);
++
++                WorkspaceRecoveryException ex = await Assert.ThrowsAsync<WorkspaceRecoveryException>(() => h17.RecoveryService.RecoverWorkspaceAsync());
++                Assert.Equal("RECOVERY_BACKUP_TEMP_PART_PATH_MISMATCH", ex.FailureCode);
++                await AssertPreservedAfterFailureAsync(h17, f.OperationUuid, WorkspaceOperationState.ArchiveStaged, badJson, f.QuarantineOpDir, before);
++            }
++        }
++
++        // SC-18: Operation UUID mismatch in .part filename.
++        using (BackupRestoreTestHarness h18 = new())
++        {
++            CrashedBackupFixture f = await SetupCrashedBackupAtStateAsync(h18, WorkspaceOperationState.ArchiveStaged, isCrossVolume: true);
++            string foreignUuid = Guid.NewGuid().ToString("D").ToLowerInvariant();
++            string foreignPart = $"{f.DestArchivePath}.{foreignUuid}.part";
++            await File.WriteAllBytesAsync(foreignPart, Encoding.UTF8.GetBytes("FOREIGN-UUID-PART"));
++            string badJson = BuildCrossVolumeBackupDetailsJson(h18, foreignPart, recoveryAttempts: 0);
++            await OverwriteOperationDetailsJsonAsync(h18, f.OperationUuid, badJson);
++
++            PreservedFilesSnapshot before = await CaptureFileSnapshotAsync(f.LiveDbPath, f.OwnedPartPath, foreignPart, f.StagingSentinelPath);
++            WorkspaceRecoveryException ex = await Assert.ThrowsAsync<WorkspaceRecoveryException>(() => h18.RecoveryService.RecoverWorkspaceAsync());
++            Assert.Equal("RECOVERY_BACKUP_TEMP_PART_PATH_MISMATCH", ex.FailureCode);
++            await AssertPreservedAfterFailureAsync(h18, f.OperationUuid, WorkspaceOperationState.ArchiveStaged, badJson, f.QuarantineOpDir, before);
++        }
++
++        // SC-19: Reparse-point / NTFS junction substitution on .part ancestor directory AND UnsafePath probe!
++        using (BackupRestoreTestHarness h19 = new())
++        {
++            CrashedBackupFixture f = await SetupCrashedBackupAtStateAsync(h19, WorkspaceOperationState.ArchiveStaged, isCrossVolume: true);
++            string originalDetails = (await h19.ReadOperationAsync(f.OperationUuid))!.DetailsJson;
++            PreservedFilesSnapshot before = await CaptureFileSnapshotAsync(f.LiveDbPath, f.OwnedPartPath, f.StagingSentinelPath);
++
++            // Subcase 19a: Injected UnsafePath probe on .part -> fail closed without deleting .staging or .part, and do NOT acknowledge abandoned mutex.
++            WorkspaceRecoveryService unsafePartProbeRecovery = new(
++                h19.Options,
++                h19.ConnectionFactory,
++                h19.WorkspaceLock,
++                h19.MigrationRunner,
++                archiveLimits: null,
++                availabilityProbe: (path, expectedVol) => path.EndsWith(".part", StringComparison.OrdinalIgnoreCase)
++                    ? new ExternalArchiveAvailabilityProbeResult(ExternalArchiveAvailabilityStatus.UnsafePath, path, null, "PATH_REPARSE_POINT")
++                    : WorkspacePathGuard.ProbeExternalArchiveAvailability(path, expectedVol));
++
++            using (Mutex keeper = AbandonWorkspaceMutexDeterministically(h19.WorkspaceLock.MutexName))
++            await using (IWorkspaceLockHandle abandonedHandle = await h19.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5)))
++            {
++                GC.KeepAlive(keeper);
++                WorkspaceRecoveryException exProbe = await Assert.ThrowsAsync<WorkspaceRecoveryException>(
++                    () => unsafePartProbeRecovery.RecoverWorkspaceAsync(abandonedHandle));
++                Assert.Equal("RECOVERY_BACKUP_TEMP_PART_UNSAFE_PATH", exProbe.FailureCode);
++                Assert.False(abandonedHandle.IsAbandonedRecoveryCompleted);
++            }
++
++            await AssertPreservedAfterFailureAsync(h19, f.OperationUuid, WorkspaceOperationState.ArchiveStaged, originalDetails, f.QuarantineOpDir, before);
++
++            // Subcase 19b: Real NTFS junction substituted in place of the destination directory!
++            string destDir = Path.GetDirectoryName(f.DestArchivePath)!;
++            string realTargetDir = Path.Combine(h19.ExternalRoot, "junction_real_target");
++            Directory.Move(destDir, realTargetDir);
++            CreateNtfsDirectoryJunction(destDir, realTargetDir);
++
++            try
++            {
++                using Mutex keeperJ = AbandonWorkspaceMutexDeterministically(h19.WorkspaceLock.MutexName);
++                await using IWorkspaceLockHandle abandonedHandleJ = await h19.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
++                GC.KeepAlive(keeperJ);
++
++                WorkspaceRecoveryException exJunc = await Assert.ThrowsAsync<WorkspaceRecoveryException>(
++                    () => h19.RecoveryService.RecoverWorkspaceAsync(abandonedHandleJ));
++                Assert.Equal("RECOVERY_BACKUP_UNSAFE_DESTINATION", exJunc.FailureCode);
++                Assert.False(abandonedHandleJ.IsAbandonedRecoveryCompleted);
++                Assert.True(File.Exists(Path.Combine(realTargetDir, Path.GetFileName(f.OwnedPartPath!))));
++                Assert.True(File.Exists(f.StagingSentinelPath!));
++                Assert.Equal(WorkspaceOperationState.ArchiveStaged, (await h19.ReadOperationAsync(f.OperationUuid))!.State);
++            }
++            finally
++            {
++                // Remove junction safely (Directory.Delete on junction removes only the link, not target contents).
++                if (Directory.Exists(destDir))
++                {
++                    Directory.Delete(destDir, recursive: false);
++                }
++            }
++        }
++    }
++
++    [Fact]
++    public async Task SC_20_AbandonedMutex_NotAcknowledgedWhenPreSwapOrBackupFailsClosed()
++    {
++        // Pre-swap Restore Staged with corrupt details -> throws WorkspaceRecoveryException & abandoned lock NOT acknowledged.
++        using (BackupRestoreTestHarness hRestore = new())
++        {
++            CrashedRestoreFixture f = await SetupCrashedRestoreAtStateAsync(hRestore, WorkspaceOperationState.Staged);
++            await OverwriteOperationDetailsJsonAsync(hRestore, f.OperationUuid, "{bad-json");
++
++            using Mutex keeper = AbandonWorkspaceMutexDeterministically(hRestore.WorkspaceLock.MutexName);
++            await using IWorkspaceLockHandle handle = await hRestore.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
++            GC.KeepAlive(keeper);
++
++            WorkspaceRecoveryException ex = await Assert.ThrowsAsync<WorkspaceRecoveryException>(
++                () => hRestore.RecoveryService.RecoverWorkspaceAsync(handle));
++            Assert.Equal("RECOVERY_DETAILS_MALFORMED_JSON", ex.FailureCode);
++            Assert.False(handle.IsAbandonedRecoveryCompleted);
++        }
++
++        // Backup ArchiveStaged with corrupt details -> throws WorkspaceRecoveryException & abandoned lock NOT acknowledged.
++        using (BackupRestoreTestHarness hBackup = new())
++        {
++            CrashedBackupFixture f = await SetupCrashedBackupAtStateAsync(hBackup, WorkspaceOperationState.ArchiveStaged, isCrossVolume: false);
++            await OverwriteOperationDetailsJsonAsync(hBackup, f.OperationUuid, "{bad-json");
++
++            using Mutex keeper = AbandonWorkspaceMutexDeterministically(hBackup.WorkspaceLock.MutexName);
++            await using IWorkspaceLockHandle handle = await hBackup.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
++            GC.KeepAlive(keeper);
++
++            WorkspaceRecoveryException ex = await Assert.ThrowsAsync<WorkspaceRecoveryException>(
++                () => hBackup.RecoveryService.RecoverWorkspaceAsync(handle));
++            Assert.Equal("RECOVERY_DETAILS_MALFORMED_JSON", ex.FailureCode);
++            Assert.False(handle.IsAbandonedRecoveryCompleted);
++        }
++    }
++
++    [Fact]
++    public async Task SC_21_1_RestoreStaged_RecoveryAttemptsAllSevenVariants() =>
++        await VerifyRestoreRecoveryAttemptsAllSevenVariantsAsync(WorkspaceOperationState.Staged);
++
++    [Fact]
++    public async Task SC_21_2_RestoreQuiesced_RecoveryAttemptsAllSevenVariants() =>
++        await VerifyRestoreRecoveryAttemptsAllSevenVariantsAsync(WorkspaceOperationState.Quiesced);
++
++    [Fact]
++    public async Task SC_21_3_RestoreLiveBackedUp_RecoveryAttemptsAllSevenVariants() =>
++        await VerifyRestoreRecoveryAttemptsAllSevenVariantsAsync(WorkspaceOperationState.LiveBackedUp);
++
++    [Fact]
++    public async Task SC_21_4_RestoreTargetReplaced_RecoveryAttemptsAllSevenVariants() =>
++        await VerifyRestoreRecoveryAttemptsAllSevenVariantsAsync(WorkspaceOperationState.TargetReplaced);
++
++    [Fact]
++    public async Task SC_21_5_RestoreRollbackInProgress_RecoveryAttemptsAllSevenVariants() =>
++        await VerifyRestoreRecoveryAttemptsAllSevenVariantsAsync(WorkspaceOperationState.RollbackInProgress);
++
++    [Fact]
++    public async Task SC_21_6_RestoreRegistryCommitted_RecoveryAttemptsAllSevenVariants() =>
++        await VerifyRestoreRecoveryAttemptsAllSevenVariantsAsync(WorkspaceOperationState.RegistryCommitted);
++
++    [Fact]
++    public async Task SC_21_7_BackupStaged_RecoveryAttemptsAllSevenVariants() =>
++        await VerifyBackupRecoveryAttemptsAllSevenVariantsAsync(WorkspaceOperationState.Staged, isCrossVolume: false);
++
++    [Fact]
++    public async Task SC_21_8_BackupArchiveStaged_RecoveryAttemptsAllSevenVariants()
++    {
++        // Same-volume published .abak AND cross-volume flushed .part.
++        await VerifyBackupRecoveryAttemptsAllSevenVariantsAsync(WorkspaceOperationState.ArchiveStaged, isCrossVolume: false);
++        await VerifyBackupRecoveryAttemptsAllSevenVariantsAsync(WorkspaceOperationState.ArchiveStaged, isCrossVolume: true);
++    }
++
++    private sealed record CrashedRestoreFixture(
++        string OperationUuid,
++        string LiveDbPath,
++        string PreRestoreDbPath,
++        string StagingDbPath,
++        string QuarantineOpDir);
++
++    private sealed record CrashedBackupFixture(
++        string OperationUuid,
++        string LiveDbPath,
++        string DestArchivePath,
++        string? OwnedPartPath,
++        string? StagingSentinelPath,
++        string QuarantineOpDir);
++
++    private sealed record PreservedFilesSnapshot(Dictionary<string, string> PathToSha256);
++
++    private static async Task VerifyRestoreRecoveryAttemptsAllSevenVariantsAsync(WorkspaceOperationState state)
++    {
++        bool isPreSwap = state is WorkspaceOperationState.Staged or WorkspaceOperationState.Quiesced;
++        bool isRegistryCommitted = state == WorkspaceOperationState.RegistryCommitted;
++        string hadLiveToken = isPreSwap ? "null" : "true";
++
++        (string Name, string? RecoveryAttemptsFragment, string? ExpectedErrorCode)[] invalidVariants =
++        [
++            ("missing", null, "RECOVERY_DETAILS_MISSING_RECOVERY_ATTEMPTS"),
++            ("explicit_null", "null", "RECOVERY_DETAILS_NULL_RECOVERY_ATTEMPTS"),
++            ("negative", "-1", "RECOVERY_DETAILS_INVALID_RECOVERY_ATTEMPTS"),
++            ("string", "\"1\"", "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE"),
++            ("boolean", "true", "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE"),
++            ("float", "1.5", "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE"),
++            ("overflow_int32", "2147483648", "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE"),
++            ("overflow_huge", "9999999999999999999", "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE")
++        ];
++
++        foreach ((string _, string? fragment, string? expectedCode) in invalidVariants)
++        {
++            using BackupRestoreTestHarness harness = new();
++            CrashedRestoreFixture fixture = await SetupCrashedRestoreAtStateAsync(harness, state, useV1Archive: isRegistryCommitted);
++            string json = BuildRestoreDetailsJson(hadLiveToken, fragment);
++            await OverwriteOperationDetailsJsonAsync(harness, fixture.OperationUuid, json);
++
++            PreservedFilesSnapshot before = await CaptureFileSnapshotAsync(
++                fixture.LiveDbPath,
++                fixture.PreRestoreDbPath,
++                fixture.StagingDbPath);
++
++            if (isPreSwap)
++            {
++                using Mutex keeper = AbandonWorkspaceMutexDeterministically(harness.WorkspaceLock.MutexName);
++                await using IWorkspaceLockHandle abandonedHandle = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
++                GC.KeepAlive(keeper);
++
++                WorkspaceRecoveryException ex = await Assert.ThrowsAsync<WorkspaceRecoveryException>(
++                    () => harness.RecoveryService.RecoverWorkspaceAsync(abandonedHandle));
++                Assert.Equal(expectedCode, ex.FailureCode);
++                Assert.False(abandonedHandle.IsAbandonedRecoveryCompleted);
++
++                await AssertPreservedAfterFailureAsync(harness, fixture.OperationUuid, state, json, fixture.QuarantineOpDir, before);
++            }
++            else
++            {
++                WorkspaceRecoverySummary summary = await harness.RecoveryService.RecoverWorkspaceAsync();
++                WorkspaceRecoveryItemResult item = Assert.Single(summary.Items);
++                Assert.Equal(state, item.InitialState);
++                Assert.Equal(WorkspaceOperationState.ManualRecoveryRequired, item.FinalState);
++                Assert.Equal(WorkspaceRecoveryOutcome.ManualRecoveryRequired, item.Outcome);
++                Assert.Equal(expectedCode, item.DiagnosticCode);
++
++                if (isRegistryCommitted)
++                {
++                    Assert.Equal(1, (await harness.MigrationRunner.InspectCompanySchemaAsync(CompanyIdAlpha)).CurrentVersion);
++                }
++
++                await AssertPreservedAfterFailureAsync(
++                    harness,
++                    fixture.OperationUuid,
++                    WorkspaceOperationState.ManualRecoveryRequired,
++                    json,
++                    fixture.QuarantineOpDir,
++                    before);
++            }
++        }
++
++        // Valid recoveryAttempts = 0 and positive = 3 must succeed identically!
++        foreach (int validAttempts in new[] { 0, 3 })
++        {
++            using BackupRestoreTestHarness harness = new();
++            CrashedRestoreFixture fixture = await SetupCrashedRestoreAtStateAsync(harness, state, useV1Archive: isRegistryCommitted);
++            string validJson = BuildRestoreDetailsJson(hadLiveToken, validAttempts.ToString(CultureInfo.InvariantCulture));
++            await OverwriteOperationDetailsJsonAsync(harness, fixture.OperationUuid, validJson);
++
++            WorkspaceRecoverySummary summary = await harness.RecoveryService.RecoverWorkspaceAsync();
++            WorkspaceRecoveryItemResult item = Assert.Single(summary.Items);
++            WorkspaceOperationState expectedTerminal = isRegistryCommitted
++                ? WorkspaceOperationState.Completed
++                : WorkspaceOperationState.RolledBack;
++            Assert.Equal(expectedTerminal, item.FinalState);
++
++            if (isRegistryCommitted)
++            {
++                int latestVer = MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Company).Count;
++                Assert.Equal(latestVer, (await harness.MigrationRunner.InspectCompanySchemaAsync(CompanyIdAlpha)).CurrentVersion);
++            }
++            else
++            {
++                Assert.Equal("Current Live Co", await harness.ReadCompanyLegalNameAsync(CompanyIdAlpha));
++            }
++        }
++    }
++
++    private static async Task VerifyBackupRecoveryAttemptsAllSevenVariantsAsync(
++        WorkspaceOperationState state,
++        bool isCrossVolume)
++    {
++        (string? RecoveryAttemptsFragment, string ExpectedErrorCode)[] invalidVariants =
++        [
++            (null, "RECOVERY_DETAILS_MISSING_RECOVERY_ATTEMPTS"),
++            ("null", "RECOVERY_DETAILS_NULL_RECOVERY_ATTEMPTS"),
++            ("-1", "RECOVERY_DETAILS_INVALID_RECOVERY_ATTEMPTS"),
++            ("\"1\"", "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE"),
++            ("true", "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE"),
++            ("1.5", "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE"),
++            ("2147483648", "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE"),
++            ("9999999999999999999", "RECOVERY_DETAILS_INVALID_PROPERTY_TYPE")
++        ];
++
++        foreach ((string? fragment, string expectedCode) in invalidVariants)
++        {
++            using BackupRestoreTestHarness harness = new();
++            CrashedBackupFixture fixture = await SetupCrashedBackupAtStateAsync(harness, state, isCrossVolume);
++            string json = BuildBackupDetailsJsonWithAttempts(harness, isCrossVolume, fixture.OwnedPartPath, fragment);
++            await OverwriteOperationDetailsJsonAsync(harness, fixture.OperationUuid, json);
++
++            PreservedFilesSnapshot before = await CaptureFileSnapshotAsync(
++                fixture.LiveDbPath,
++                fixture.DestArchivePath,
++                fixture.OwnedPartPath,
++                fixture.StagingSentinelPath);
++
++            using Mutex keeper = AbandonWorkspaceMutexDeterministically(harness.WorkspaceLock.MutexName);
++            await using IWorkspaceLockHandle abandonedHandle = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
++            GC.KeepAlive(keeper);
++
++            WorkspaceRecoveryException ex = await Assert.ThrowsAsync<WorkspaceRecoveryException>(
++                () => harness.RecoveryService.RecoverWorkspaceAsync(abandonedHandle));
++            Assert.Equal(expectedCode, ex.FailureCode);
++            Assert.False(abandonedHandle.IsAbandonedRecoveryCompleted);
++
++            await AssertPreservedAfterFailureAsync(harness, fixture.OperationUuid, state, json, fixture.QuarantineOpDir, before);
++        }
++
++        // Valid recoveryAttempts = 0 and positive = 3 must recover cleanly!
++        foreach (int validAttempts in new[] { 0, 3 })
++        {
++            using BackupRestoreTestHarness harness = new();
++            CrashedBackupFixture fixture = await SetupCrashedBackupAtStateAsync(harness, state, isCrossVolume);
++            string validJson = BuildBackupDetailsJsonWithAttempts(
++                harness,
++                isCrossVolume,
++                fixture.OwnedPartPath,
++                validAttempts.ToString(CultureInfo.InvariantCulture));
++            await OverwriteOperationDetailsJsonAsync(harness, fixture.OperationUuid, validJson);
++
++            WorkspaceRecoverySummary summary = await harness.RecoveryService.RecoverWorkspaceAsync();
++            WorkspaceRecoveryItemResult item = Assert.Single(summary.Items);
++            WorkspaceOperationState expectedTerminal = state == WorkspaceOperationState.Staged
++                ? WorkspaceOperationState.Failed
++                : WorkspaceOperationState.Completed;
++            Assert.Equal(expectedTerminal, item.FinalState);
++        }
++    }
++
++    private static async Task<CrashedRestoreFixture> SetupCrashedRestoreAtStateAsync(
++        BackupRestoreTestHarness harness,
++        WorkspaceOperationState targetState,
++        bool useV1Archive = false)
++    {
++        await harness.MigrationRunner.MigrateRegistryAsync();
++        if (useV1Archive)
++        {
++            IReadOnlyList<MigrationScriptDefinition> fullManifest = MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Company);
++            SqliteMigrationRunner v1Runner = new(
++                harness.Options,
++                harness.ConnectionFactory,
++                harness.WorkspaceLock,
++                registryManifest: null,
++                companyManifest: [fullManifest[0]],
++                faultHook: null);
++            await v1Runner.MigrateCompanyAsync(CompanyIdAlpha);
++            await harness.InsertRegistryCompanyRowAsync(CompanyIdAlpha, "Archived Snapshot Co");
++            await harness.SeedCompanyDomainDataAsync(CompanyIdAlpha, "Archived Snapshot Co", "ACC-ARC", "Party Arc");
++        }
++        else
++        {
++            await harness.MigrationRunner.MigrateCompanyAsync(CompanyIdAlpha);
++            await harness.InsertRegistryCompanyRowAsync(CompanyIdAlpha, "Archived Snapshot Co");
++            await harness.SeedCompanyDomainDataAsync(CompanyIdAlpha, "Archived Snapshot Co", "ACC-ARC", "Party Arc");
++        }
++
++        string archivePath = Path.Combine(harness.ExternalRoot, $"restore_src_{Guid.NewGuid():N}.abak");
++        await harness.BackupService.CreateBackupAsync(CompanyIdAlpha, archivePath);
++
++        if (useV1Archive)
++        {
++            await harness.MigrationRunner.MigrateCompanyAsync(CompanyIdAlpha);
++        }
++
++        await harness.UpdateCompanyDisplayNameInLiveAndRegistryAsync(CompanyIdAlpha, "Current Live Co", "Party Current");
++
++        RestoreFaultStage crashStage = targetState switch
++        {
++            WorkspaceOperationState.Staged => RestoreFaultStage.AfterStaged,
++            WorkspaceOperationState.Quiesced => RestoreFaultStage.AfterQuiescedBeforeHandleProbe,
++            WorkspaceOperationState.LiveBackedUp => RestoreFaultStage.AfterLiveBackedUp,
++            WorkspaceOperationState.TargetReplaced or WorkspaceOperationState.RollbackInProgress => RestoreFaultStage.AfterTargetReplaced,
++            WorkspaceOperationState.RegistryCommitted => RestoreFaultStage.AfterRegistryCommittedBeforePostChecks,
++            _ => throw new ArgumentOutOfRangeException(nameof(targetState))
++        };
++
++        string? crashedOpUuid = null;
++        WorkspaceRestoreService crashingRestore = new(
++            harness.Options,
++            harness.ConnectionFactory,
++            harness.WorkspaceLock,
++            harness.MigrationRunner,
++            archiveLimits: null,
++            faultHook: (stage, opUuid, _, _, _) =>
++            {
++                if (stage == crashStage)
++                {
++                    crashedOpUuid = opUuid;
++                    throw new BackupSimulatedCrashException(stage.ToString());
++                }
++            });
++
++        await Assert.ThrowsAsync<BackupSimulatedCrashException>(
++            () => crashingRestore.RestoreBackupAsync(archivePath, CompanyIdAlpha));
++        Assert.NotNull(crashedOpUuid);
++
++        if (targetState == WorkspaceOperationState.RollbackInProgress)
++        {
++            WorkspaceRecoveryService crashMidRollback = new(
++                harness.Options,
++                harness.ConnectionFactory,
++                harness.WorkspaceLock,
++                harness.MigrationRunner,
++                archiveLimits: null,
++                faultHook: (stage, _, _) =>
++                {
++                    if (stage == RecoveryFaultStage.DuringRestoreRollbackBeforeComplete)
++                    {
++                        throw new BackupSimulatedCrashException(stage.ToString());
++                    }
++                });
++            await Assert.ThrowsAsync<BackupSimulatedCrashException>(
++                () => crashMidRollback.RecoverWorkspaceAsync());
++        }
++
++        string liveDbPath = harness.Options.PathGuard.GetCompanyDatabasePath(CompanyIdAlpha);
++        string preRestoreDbPath = Path.Combine(
++            harness.Options.PathGuard.GetPreRestoreOperationDirectory(crashedOpUuid!),
++            WorkspacePathGuard.CompanyDatabaseFileName);
++        string stagingDbPath = Path.Combine(
++            harness.Options.PathGuard.GetStagingOperationDirectory(crashedOpUuid!),
++            WorkspacePathGuard.CompanyDatabaseFileName);
++        string quarantineOpDir = harness.Options.PathGuard.GetQuarantineOperationDirectory(crashedOpUuid!);
++
++        return new CrashedRestoreFixture(crashedOpUuid!, liveDbPath, preRestoreDbPath, stagingDbPath, quarantineOpDir);
++    }
++
++    private static async Task<CrashedBackupFixture> SetupCrashedBackupAtStateAsync(
++        BackupRestoreTestHarness harness,
++        WorkspaceOperationState targetState,
++        bool isCrossVolume)
++    {
++        await harness.InitializeRegistryAndCompanyAsync(CompanyIdAlpha, "Backup Crash Co");
++        await harness.SeedCompanyDomainDataAsync(CompanyIdAlpha, "Backup Crash Co", "ACC-BKP", "Party Bkp");
++
++        string destDir = Path.Combine(harness.ExternalRoot, $"bkp_dest_{Guid.NewGuid():N}");
++        Directory.CreateDirectory(destDir);
++        string destArchivePath = Path.Combine(destDir, "company_backup.abak");
++
++        BackupFaultStage crashStage = targetState == WorkspaceOperationState.Staged
++            ? BackupFaultStage.AfterStagedBeforeSnapshot
++            : isCrossVolume
++                ? BackupFaultStage.AfterCrossVolumePartFlushBeforeRename
++                : BackupFaultStage.AfterFinalArchivePublishedBeforeCompleted;
++
++        string? opUuid = null;
++        string? partPath = null;
++        WorkspaceBackupService crashingBackup = new(
++            harness.Options,
++            harness.ConnectionFactory,
++            harness.WorkspaceLock,
++            archiveLimits: null,
++            isCrossVolumeProvider: _ => isCrossVolume,
++            faultHook: (stage, id, _, p) =>
++            {
++                if (stage == crashStage)
++                {
++                    opUuid = id;
++                    partPath = p;
++                    throw new BackupSimulatedCrashException(stage.ToString());
++                }
++            });
++
++        await Assert.ThrowsAsync<BackupSimulatedCrashException>(
++            () => crashingBackup.CreateBackupAsync(CompanyIdAlpha, destArchivePath));
++        Assert.NotNull(opUuid);
++
++        // Ensure a sentinel file exists in .staging/<op_uuid>/ when staging dir is present (or create it for Staged/ArchiveStaged checks).
++        string stagingDir = harness.Options.PathGuard.GetStagingOperationDirectory(opUuid!);
++        Directory.CreateDirectory(stagingDir);
++        string sentinelPath = Path.Combine(stagingDir, "staging_sentinel.tmp");
++        if (!File.Exists(sentinelPath))
++        {
++            await File.WriteAllBytesAsync(sentinelPath, Encoding.UTF8.GetBytes("STAGING-SENTINEL"));
++        }
++
++        string liveDbPath = harness.Options.PathGuard.GetCompanyDatabasePath(CompanyIdAlpha);
++        string quarantineOpDir = harness.Options.PathGuard.GetQuarantineOperationDirectory(opUuid!);
++        return new CrashedBackupFixture(opUuid!, liveDbPath, destArchivePath, partPath, sentinelPath, quarantineOpDir);
++    }
++
++    private static string BuildRestoreDetailsJson(string hadLiveToken, string? recoveryAttemptsFragment)
++    {
++        string attemptsPart = recoveryAttemptsFragment is null
++            ? string.Empty
++            : $",\"recoveryAttempts\":{recoveryAttemptsFragment}";
++        return $"{{\"isSameVolume\":true,\"destinationTempPartPath\":null,\"destinationVolumeGuid\":null,\"destinationVolumeSerial\":null,\"hadLiveDatabase\":{hadLiveToken}{attemptsPart},\"diagnosticCode\":null,\"quarantinePath\":null,\"checkpointWarning\":null}}";
++    }
++
++    private static string BuildCrossVolumeBackupDetailsJson(
++        BackupRestoreTestHarness harness,
++        string tempPartPath,
++        int recoveryAttempts) =>
++        BuildBackupDetailsJsonWithAttempts(
++            harness,
++            isCrossVolume: true,
++            tempPartPath: tempPartPath,
++            recoveryAttemptsFragment: recoveryAttempts.ToString(CultureInfo.InvariantCulture));
++
++    private static string BuildBackupDetailsJsonWithAttempts(
++        BackupRestoreTestHarness harness,
++        bool isCrossVolume,
++        string? tempPartPath,
++        string? recoveryAttemptsFragment)
++    {
++        WorkspaceVolumeIdentity vol = harness.Options.PathGuard.WorkspaceVolume;
++        string escapedGuid = System.Text.Json.JsonSerializer.Serialize(vol.VolumeGuidPath);
++        string partJson = isCrossVolume && tempPartPath is not null
++            ? System.Text.Json.JsonSerializer.Serialize(tempPartPath)
++            : "null";
++        string attemptsPart = recoveryAttemptsFragment is null
++            ? string.Empty
++            : $",\"recoveryAttempts\":{recoveryAttemptsFragment}";
++        string sameVolLiteral = isCrossVolume ? "false" : "true";
++
++        return $"{{\"isSameVolume\":{sameVolLiteral},\"destinationTempPartPath\":{partJson},\"destinationVolumeGuid\":{escapedGuid},\"destinationVolumeSerial\":{vol.VolumeSerialNumber},\"hadLiveDatabase\":null{attemptsPart},\"diagnosticCode\":null,\"quarantinePath\":null,\"checkpointWarning\":null}}";
++    }
++
++    /// <summary>
++    /// Test-only corruption injection helper: temporarily suspends <c>trg_workspace_ops_transition_guard</c>
++    /// on the isolated temp <c>registry.db</c>, updates ONLY <c>details_json</c>, and restores the exact original
++    /// trigger DDL from <c>sqlite_master</c> before recovery executes.
++    /// </summary>
++    private static async Task OverwriteOperationDetailsJsonAsync(
++        BackupRestoreTestHarness harness,
++        string operationUuid,
++        string rawDetailsJson)
++    {
++        SqliteConnection.ClearAllPools();
++        await using SqliteConnection reg = await harness.ConnectionFactory.OpenExistingRegistryWriteConnectionAsync();
++        string? triggerSql;
++        await using (SqliteCommand readTrig = reg.CreateCommand())
++        {
++            readTrig.CommandText = "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_workspace_ops_transition_guard';";
++            triggerSql = Convert.ToString(await readTrig.ExecuteScalarAsync(), CultureInfo.InvariantCulture);
++        }
++
++        Assert.False(string.IsNullOrWhiteSpace(triggerSql));
++
++        await using (SqliteCommand drop = reg.CreateCommand())
++        {
++            drop.CommandText = "DROP TRIGGER trg_workspace_ops_transition_guard;";
++            await drop.ExecuteNonQueryAsync();
++        }
++
++        try
++        {
++            await using SqliteCommand upd = reg.CreateCommand();
++            upd.CommandText = "UPDATE workspace_operations_log SET details_json = @Details WHERE operation_uuid = @Id;";
++            upd.Parameters.AddWithValue("@Details", rawDetailsJson);
++            upd.Parameters.AddWithValue("@Id", operationUuid);
++            Assert.Equal(1, await upd.ExecuteNonQueryAsync());
++        }
++        finally
++        {
++            await using SqliteCommand restore = reg.CreateCommand();
++            restore.CommandText = triggerSql!;
++            await restore.ExecuteNonQueryAsync();
++        }
++    }
++
++    private static async Task<PreservedFilesSnapshot> CaptureFileSnapshotAsync(params string?[] candidatePaths)
++    {
++        SqliteConnection.ClearAllPools();
++        Dictionary<string, string> hashes = new(StringComparer.OrdinalIgnoreCase);
++        foreach (string? path in candidatePaths)
++        {
++            if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
++            {
++                hashes[path] = await BackupArchivePackage.ComputeFileSha256Async(path, CancellationToken.None);
++            }
++        }
++
++        return new PreservedFilesSnapshot(hashes);
++    }
++
++    private static async Task AssertPreservedAfterFailureAsync(
++        BackupRestoreTestHarness harness,
++        string operationUuid,
++        WorkspaceOperationState expectedJournalState,
++        string expectedExactDetailsJson,
++        string quarantineOpDir,
++        PreservedFilesSnapshot before)
++    {
++        SqliteConnection.ClearAllPools();
++
++        WorkspaceOperationRecord? row = await harness.ReadOperationAsync(operationUuid);
++        Assert.NotNull(row);
++        Assert.Equal(expectedJournalState, row!.State);
++        Assert.Equal(expectedExactDetailsJson, row.DetailsJson);
++
++        Assert.False(Directory.Exists(quarantineOpDir), $"Unexpected quarantine directory created: {quarantineOpDir}");
++
++        foreach ((string path, string expectedSha) in before.PathToSha256)
++        {
++            Assert.True(File.Exists(path), $"Protected file was deleted or moved: {path}");
++            string actualSha = await BackupArchivePackage.ComputeFileSha256Async(path, CancellationToken.None);
++            Assert.Equal(expectedSha, actualSha);
++        }
++    }
++
++    private static void CreateNtfsDirectoryJunction(string junctionPath, string targetDirectory)
++    {
++        ProcessStartInfo psi = new()
++        {
++            FileName = "cmd.exe",
++            Arguments = $"/c mklink /J \"{junctionPath}\" \"{targetDirectory}\"",
++            RedirectStandardOutput = true,
++            RedirectStandardError = true,
++            UseShellExecute = false,
++            CreateNoWindow = true
++        };
++
++        using Process process = Process.Start(psi)!;
++        process.WaitForExit(10_000);
++        Assert.Equal(0, process.ExitCode);
++    }
++
+     private static IOException CreateDiskFullException() =>
+         new("Simulated disk full error.", HrErrorDiskFull);
+ 
